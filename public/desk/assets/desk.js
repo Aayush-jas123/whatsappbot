@@ -32,9 +32,13 @@
     pendingContext: null,    // context payload that landed before the core did
     settings: { teams: {}, canned: [], templates: {}, sla: {}, cost: {}, portalRouting: {} },
     composer: { mode: 'reply', text: '', media: [], lastAiDraft: null },
-    orderExpanded: true,
+    // Customer Info opens expanded and the other three start collapsed; all four
+    // are re-set per ticket in loadDetail, so opening a ticket always lands on
+    // the same rail.
+    orderExpanded: false,
     customerExpanded: true,
-    returnsExpanded: true,
+    returnsExpanded: false,
+    riskExpanded: false,
     pollInterval: null,
     modal: null,          // { tab: 'sla'|'teams'|'canned'|'templates'|'cost'|'portals'|'distribute'|'panalytics'|'whitelist' }
     portals: null,        // cached GET /support-portals rows
@@ -73,8 +77,8 @@
   function istDateKey(d) {
     return Intl.DateTimeFormat ? new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(d) : '';
   }
-  // "Logins today" for the KPI pill, derived from the cached 7-day trend so
-  // the pill costs no extra request. null = panel data not loaded yet.
+  // "Logins today" for the Settings ▸ Logins panel, derived from the cached
+  // 7-day trend so the chip costs no extra request. null = data not loaded yet.
   function loginsToday() {
     if (!S.logins) return null;
     var todayKey = istDateKey(new Date());
@@ -153,7 +157,10 @@
     pin: '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0z"/><circle cx="12" cy="10" r="3"/></svg>',
     video: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m22 8-6 4 6 4V8Z"/><rect x="2" y="6" width="14" height="12" rx="2"/></svg>',
     zap: '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>',
-    chevron: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>'
+    chevron: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>',
+    refresh: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>',
+    gear: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>',
+    logout: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>'
   };
   function headIcon(svg) { return '<span class="desk-head-icon">' + svg + '</span>'; }
 
@@ -253,8 +260,6 @@
   function refreshStats() {
     api('/api/support/admin/stats').then(function (st) {
       S.stats = st;
-      var k = $('DeskKpis');
-      if (k) k.innerHTML = kpiHtml();
     }).catch(function () {});
   }
   // Website account logins (storefront OTP) come from the returns server via
@@ -263,8 +268,6 @@
   function refreshLogins() {
     return api('/api/support/admin/login-stats?days=7').then(function (d) {
       S.logins = d;
-      var k = $('DeskKpis');
-      if (k) k.innerHTML = kpiHtml();
     }).catch(function () {});
   }
   function loadTickets() {
@@ -287,6 +290,10 @@
     S.detail = null;
     S.detailReady = false;
     S.expandedOrders = {};
+    // Customer Info always re-opens expanded; the other three always re-open
+    // collapsed, so opening a ticket never inherits the previous ticket's rail.
+    S.customerExpanded = true;
+    S.orderExpanded = S.returnsExpanded = S.riskExpanded = false;
     S.pendingContext = null;
     // Phase 1: cheap reads only \u2014 header, thread and composer render at once.
     api('/api/support/admin/tickets/' + id).then(function (d) {
@@ -342,11 +349,10 @@
       +     '<h1>Support Desk</h1>'
       +     '<span class="desk-user-tag">' + esc(S.user) + '</span>'
       +   '</div>'
-      +   '<div class="desk-kpi-strip" id="DeskKpis">' + kpiHtml() + '</div>'
       +   '<div class="desk-topbar-actions">'
-      +     '<button class="desk-btn-plain" onclick="DESK.syncOrders()">Sync orders</button>'
-      +     '<button class="desk-btn-plain" onclick="DESK.openSettings()">Settings</button>'
-      +     '<button class="desk-btn-plain" onclick="DESK.logout()">Sign out</button>'
+      +     '<button class="desk-btn-plain" onclick="DESK.syncOrders()">' + IC.refresh + ' Sync orders</button>'
+      +     '<button class="desk-btn-plain" onclick="DESK.openSettings()">' + IC.gear + ' Settings</button>'
+      +     '<button class="desk-btn-plain" onclick="DESK.logout()">' + IC.logout + ' Sign out</button>'
       +   '</div>'
       + '</div>'
       + '<div class="desk-main">'
@@ -354,16 +360,6 @@
       +   '<div class="desk-detail" id="DeskDetail"><div class="desk-empty-detail">Select a ticket from the queue to see the full order, issue and conversation context.</div></div>'
       + '</div>'
       + '</div>';
-  }
-  function kpiHtml() {
-    var s = S.stats || {};
-    return '<div class="desk-kpi-pill"><span class="lbl">Open</span><span class="val">' + (s.open || 0) + '</span></div>'
-      + '<div class="desk-kpi-pill"><span class="lbl">Awaiting</span><span class="val">' + (s.awaiting || 0) + '</span></div>'
-      + '<div class="desk-kpi-pill' + (s.sla > 0 ? ' bad' : '') + '"><span class="lbl">Past SLA</span><span class="val">' + (s.sla || 0) + '</span></div>'
-      + '<div class="desk-kpi-pill"><span class="lbl">To approve</span><span class="val">' + (s.requests || 0) + '</span></div>'
-      + '<div class="desk-kpi-pill"><span class="lbl">Closed today</span><span class="val">' + (s.closedToday || 0) + '</span></div>'
-      + '<div class="desk-kpi-pill"><span class="lbl">Avg CSAT</span><span class="val">' + (s.avgCsat == null ? '\u2013' : s.avgCsat + '/5') + '</span></div>'
-      + '<div class="desk-kpi-pill desk-kpi-click" title="Website account logins \u2014 click for the full panel" onclick="DESK.openSettings(\'logins\')"><span class="lbl">Logins today</span><span class="val">' + (loginsToday() == null ? '\u2013' : loginsToday()) + '</span></div>';
   }
 
   // ---------- queue ----------
@@ -506,13 +502,14 @@
     if (!el || !S.detail) return;
     var d = S.detail, t = d.ticket;
 
-    // Two-column workspace:
-    // 1. Unified Ticket Header (Status, Priority, Team, Category, SLA in one clean header)
-    // 2. Action Column (Left): Conversation + composer, served by the core read
-    // 3. Context Column (Right): customer + orders + risk, filled by the lazy
+    // Two-column workspace. The ticket header is no longer a bar above the
+    // split: it folds into the conversation card's heading area, so the split
+    // is the only child here and both columns start at the queue's level.
+    // 1. Action Column (Left): ticket head + conversation + composer, served
+    //    by the core read
+    // 2. Context Column (Right): customer + orders + risk, filled by the lazy
     //    context read (skeleton until it lands)
     el.innerHTML = ''
-      + unifiedTicketHeader(d, t)
       + '<div class="desk-workspace-split">'
       +   '<div class="desk-action-col">'
       +     issueAndConversationCard(d, t)
@@ -587,8 +584,8 @@
       + '</div>';
   }
 
-  // ── Unified Ticket Header (Single clean header bar: Status, Priority, Team, Category, SLA) ──
-  function unifiedTicketHeader(d, t) {
+  // ── Ticket Head (identity row only; renders as the conversation card's heading band) ──
+  function unifiedTicketHeader(d, t, totalMsgCount) {
     var sla = d.sla || t.sla;
     var slaHtml = sla ? (sla.bad
       ? '<span class="desk-pill-badge pill-sla-bad" title="Overdue SLA">' + esc((sla.label || 'OVERDUE').toUpperCase()) + '</span>'
@@ -600,38 +597,37 @@
 
     var statusPill = '<span class="desk-pill ' + esc(t.status) + '"><span class="desk-status-indicator"></span>' + esc(t.status) + '</span>';
 
-    // Same three states as the queue pill, spelled out: stamped owner, shift
-    // claim, or still waiting for distribution.
+    // Same three states as the queue pill, but as one pill: the explanation
+    // goes on the tooltip so the row stays a single line. Unassigned has no
+    // pill to host a tooltip, so it stays as visible text.
     var pt = t.portal;
+    var portalTitle = pt
+      ? esc(pt.name) + ' \u2014 ' + (pt.via === 'assigned'
+        ? (pt.active === false ? 'portal is switched off' : 'stamped owner')
+        : 'claimed by shift window, not stamped')
+      : 'No portal stamped \u2014 distribute from Settings \u203a Distribution';
     var portalHtml = pt
-      ? '<span class="desk-pill-badge ' + (pt.via === 'assigned' ? 'pill-portal' : 'pill-portal-shift') + '">' + esc(pt.name) + '</span>'
-        + (pt.via !== 'assigned'
-          ? ' <span class="desk-portal-note">claimed by shift window, not stamped</span>'
-          : (pt.active === false ? ' <span class="desk-portal-note">portal is switched off</span>' : ''))
-      : '<span class="desk-portal-note">Unassigned \u2014 distribute from Settings \u203a Distribution</span>';
+      ? '<span class="desk-pill-badge ' + (pt.via === 'assigned' ? 'pill-portal' : 'pill-portal-shift') + '" title="' + portalTitle + '">' + esc(pt.name) + '</span>'
+      : '<span class="desk-portal-note" title="' + portalTitle + '">Unassigned</span>';
 
     var ticketNum = t.ticket_number ? (String(t.ticket_number).charAt(0) === '#' ? t.ticket_number : '#' + t.ticket_number) : ('#' + t.id);
 
-    return '<div class="desk-unified-head">'
+    return '<div class="desk-ticket-head">'
       + '<div class="desk-unified-head-top">'
       +   '<div class="desk-head-left">'
       +     '<button class="desk-btn-plain desk-back-btn" id="DeskBack" style="display:none" onclick="DESK.backToQueue()">&larr; Queue</button>'
       +     '<span class="desk-ticket-tag">TICKET</span>'
       +     '<h2 class="desk-head-num">' + esc(ticketNum) + '</h2>'
+      +     portalHtml
       +     statusPill
       +     slaHtml
       +     chBadge
       +   '</div>'
       +   '<div class="desk-head-controls">'
       +     priorityControls(t)
+      +     (d.requestKey ? '<span class="desk-pill-badge pill-request">Action Required</span>' : '')
+      +     (typeof totalMsgCount === 'number' ? '<span class="desk-tag">' + totalMsgCount + ' ' + (totalMsgCount === 1 ? 'message' : 'messages') + '</span>' : '')
       +   '</div>'
-      + '</div>'
-      + '<div class="desk-unified-head-meta">'
-      +   '<div class="desk-meta-item"><span class="lbl">Category</span><span class="val"><strong>' + esc(t.reason_label || t.reason || 'General') + '</strong> &rsaquo; ' + esc(t.sub_label || t.sub || 'Inquiry') + '</span></div>'
-      +   '<div class="desk-meta-item"><span class="lbl">Assigned Team</span><span class="val">' + esc(t.team && S.settings.teams[t.team] ? S.settings.teams[t.team] : (t.team || 'Unassigned')) + '</span></div>'
-      +   '<div class="desk-meta-item"><span class="lbl">Support portal</span><span class="val">' + portalHtml + '</span></div>'
-      +   '<div class="desk-meta-item"><span class="lbl">Created</span><span class="val">' + fmtTime(t.created_at) + '</span></div>'
-      +   '<div class="desk-meta-item"><span class="lbl">Updated</span><span class="val">' + fmtTime(t.updated_at) + '</span></div>'
       + '</div>'
       + '</div>';
   }
@@ -695,11 +691,10 @@
       orderStatus = rawStage.toUpperCase();
     }
 
-    var ctx = d.context || {};
     var ordersCount = Number(h.orders) || (d.orders && d.orders.length) || 1;
-    var returnsCount = (ctx.returns && ctx.returns.length) || (ctx.exchanges && ctx.exchanges.length) || Number(h.rto) || 0;
     var phone10 = phone.replace(/\D/g, '').slice(-10);
-    var isExpanded = (S.customerExpanded !== false);
+    var waSvg = '<svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><path d="M12.04 2c-5.46 0-9.91 4.45-9.91 9.91 0 1.75.46 3.45 1.32 4.95L2.05 22l5.25-1.38c1.45.79 3.08 1.21 4.74 1.21 5.46 0 9.91-4.45 9.91-9.91 0-2.65-1.03-5.14-2.9-7.01A9.82 9.82 0 0 0 12.04 2z"/></svg>';
+    var isExpanded = !!S.customerExpanded;
 
     return '<div class="desk-card desk-customer-info-card' + (isExpanded ? ' is-expanded' : ' is-collapsed') + '" id="DeskCustomerCard">'
       // Clickable Header Bar with smooth arrow animation & summary info
@@ -709,10 +704,9 @@
       +     '<span class="desk-collapse-hint desk-cust-collapse-hint">' + (isExpanded ? 'Click to collapse' : 'Click to expand') + '</span>'
       +   '</div>'
       +   '<div class="desk-order-bar-actions">'
-      +     '<span class="desk-order-chip">' + esc(name) + '</span>'
-      +     (phone !== '\u2013' ? '<span class="desk-order-chip">+' + esc(phone) + '</span>' : '')
+      // The collapsed bar keeps only the count badge. Identity chips and the
+      // WhatsApp action moved into the body so every rail bar stays one line.
       +     '<span class="desk-pill stage">' + ordersCount + ' ' + (ordersCount === 1 ? 'order' : 'orders') + '</span>'
-      +     (phone10 ? '<a class="desk-btn desk-btn-wa desk-btn-sm" target="_blank" rel="noopener" href="https://wa.me/91' + esc(phone10) + '" onclick="event.stopPropagation()" title="Open WhatsApp Chat"><svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><path d="M12.04 2c-5.46 0-9.91 4.45-9.91 9.91 0 1.75.46 3.45 1.32 4.95L2.05 22l5.25-1.38c1.45.79 3.08 1.21 4.74 1.21 5.46 0 9.91-4.45 9.91-9.91 0-2.65-1.03-5.14-2.9-7.01A9.82 9.82 0 0 0 12.04 2z"/></svg> WhatsApp</a>' : '')
       +     '<span class="desk-collapse-arrow">' + IC.chevron + '</span>'
       +   '</div>'
       + '</div>'
@@ -725,19 +719,9 @@
       +     '<div class="desk-ci-row"><span class="ci-lbl">Location:</span><span class="ci-val">' + esc(location) + '</span></div>'
       +     '<div class="desk-ci-row"><span class="ci-lbl">Order:</span><span class="ci-val">' + orderAnchor(hubOrderHref(orderNum), '<span class="desk-order-chip">#' + esc(orderNum) + '</span>') + '</span></div>'
       +     '<div class="desk-ci-row"><span class="ci-lbl">Status:</span><span class="ci-val"><span class="desk-pill stage">' + esc(orderStatus) + '</span></span></div>'
-      +     '<div class="desk-ci-stats-grid">'
-      +       '<div class="desk-ci-stat-tile">'
-      +         '<div class="ci-stat-num">' + ordersCount + '</div>'
-      +         '<div class="ci-stat-lbl">ORDERS</div>'
-      +       '</div>'
-      +       '<div class="desk-ci-stat-tile">'
-      +         '<div class="ci-stat-num">' + returnsCount + '</div>'
-      +         '<div class="ci-stat-lbl">RETURNS</div>'
-      +       '</div>'
-      +     '</div>'
       +   '</div>'
       +   '<div class="desk-ci-actions">'
-      +     '<button type="button" class="desk-btn-ci-outline" onclick="DESK.toggleOrderHistory()">VIEW ORDER DETAILS</button>'
+      +     (phone10 ? '<a class="desk-btn desk-btn-wa" target="_blank" rel="noopener" href="https://wa.me/91' + esc(phone10) + '" title="Open WhatsApp Chat">' + waSvg + ' WhatsApp</a>' : '')
       +     '<button type="button" class="desk-btn-ci-solid" onclick="DESK.openResolve()">MARK AS RESOLVED</button>'
       +   '</div>'
       + '</div>'
@@ -844,9 +828,8 @@
       +     '<span class="desk-collapse-hint">' + (isExpanded ? 'Click to collapse' : 'Click to expand') + '</span>'
       +   '</div>'
       +   '<div class="desk-order-bar-actions">'
-      +     (orderNum ? orderAnchor(hubOrderHref(orderNum), '<span class="desk-order-chip">#' + esc(orderNum) + '</span>') : '')
-      +     (stageLabel ? '<span class="desk-pill stage">' + esc(stageLabel) + '</span>' : '')
-      +     (o && o.total != null ? '<span class="desk-order-chip price">' + money(o.total) + '</span>' : '')
+      // Order number, stage and price moved into the body summary strip; the
+      // bar shows title, hint and arrow only, like the other rail cards.
       +     '<span class="desk-collapse-arrow">' + IC.chevron + '</span>'
       +   '</div>'
       + '</div>'
@@ -855,8 +838,16 @@
       // payment, address, itemised lines) already renders through
       // orderRowDetail; there is no separate "current order" panel to keep.
       + '<div class="desk-order-body" id="DeskOrderBody">'
+      +   (orderNum || stageLabel || (o && o.total != null)
+        ? '<div class="desk-oh-summary">'
+          + (orderNum ? orderAnchor(hubOrderHref(orderNum), '<span class="desk-order-chip">#' + esc(orderNum) + '</span>') : '')
+          + (stageLabel ? '<span class="desk-pill stage">' + esc(stageLabel) + '</span>' : '')
+          + (o && o.total != null ? '<span class="desk-order-chip price">' + money(o.total) + '</span>' : '')
+          + '</div>'
+        : '')
       +   '<div class="desk-section-subhead">All Orders <span class="desk-muted">(' + orders.length + ' \u2014 ticket order first)</span></div>'
       +   '<div class="desk-history-list">' + (rows || '<div class="desk-set-sub">No orders on record for this customer.</div>') + '</div>'
+      + '</div>'
       + '</div>';
   }
 
@@ -872,6 +863,9 @@
   function toggleReturnsExchanges(forceExpand) {
     toggleCollapsible('returnsExpanded', 'DeskReturnsCard', '.desk-ret-collapse-hint', forceExpand, false);
   }
+  function toggleRiskCard(forceExpand) {
+    toggleCollapsible('riskExpanded', 'DeskRiskCard', '.desk-collapse-hint', forceExpand, false);
+  }
   function openReturnPortal(requestId) {
     var base = returnsPortalBase();
     var url = requestId ? base + '#requestId=' + encodeURIComponent(requestId) : base;
@@ -885,7 +879,7 @@
     reqs.sort(function (a, b) { return new Date(b.r.created_at || 0) - new Date(a.r.created_at || 0); });
 
     var count = reqs.length;
-    var isExpanded = (S.returnsExpanded !== false);
+    var isExpanded = !!S.returnsExpanded;
     // An empty list is a fact about the customer only when the returns server
     // was actually reachable; otherwise it may simply be unread.
     var offlineNote = (count && d.returnsConnected === false)
@@ -937,7 +931,7 @@
       +   ' onkeydown="if(event.key===\'Enter\'||event.key===\' \'){event.preventDefault();DESK.toggleReturnsExchanges();}"'
       +   ' title="Click to ' + (isExpanded ? 'collapse' : 'expand') + ' returns &amp; exchanges">'
       +   '<div class="desk-card-title">'
-      +     '<svg class="desk-head-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10h10a8 8 0 0 1 8 8v2M3 10l6 6m-6-6l6-6"/></svg>'
+      +     headIcon('<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10h10a8 8 0 0 1 8 8v2M3 10l6 6m-6-6l6-6"/></svg>')
       +     ' Returns / Exchanges'
       +     '<span class="desk-re-count' + (count > 0 ? ' has-items' : '') + '">' + count + '</span>'
       +     '<span class="desk-collapse-hint desk-ret-collapse-hint">' + (isExpanded ? 'Click to collapse' : 'Click to expand') + '</span>'
@@ -1009,10 +1003,6 @@
     var custName = t.customer_name || 'Customer';
     var custInitials = custName.split(' ').map(function (w) { return w[0]; }).filter(Boolean).slice(0, 2).join('').toUpperCase() || 'C';
 
-    var chBadge = (t.channel === 'whatsapp')
-      ? '<span class="desk-ch-badge ch-wa"><svg width="10" height="10" viewBox="0 0 24 24" fill="currentColor"><path d="M12.04 2c-5.46 0-9.91 4.45-9.91 9.91 0 1.75.46 3.45 1.32 4.95L2.05 22l5.25-1.38c1.45.79 3.08 1.21 4.74 1.21 5.46 0 9.91-4.45 9.91-9.91 0-2.65-1.03-5.14-2.9-7.01A9.82 9.82 0 0 0 12.04 2z"/></svg> WhatsApp</span>'
-      : '<span class="desk-ch-badge ch-web">Website</span>';
-
     // Build chronological chat stream
     // 1. Initial customer problem statement is message #1
     var threadHtml = '';
@@ -1035,44 +1025,58 @@
     }
 
     var problemText = t.message ? esc(t.message) : '<em>No issue description message recorded.</em>';
-    var problemMeta = '';
+    var tplFields = '';
     if (t.preference) {
-      problemMeta += '<div class="desk-bubble-detail"><strong>Requested Preference:</strong> ' + esc(t.preference) + '</div>';
+      tplFields += '<div class="tpl-field"><span class="tpl-lbl">Preference</span><span class="tpl-val">' + esc(t.preference) + '</span></div>';
     }
     if (t.new_address) {
-      problemMeta += '<div class="desk-bubble-detail"><strong>Requested New Address:</strong> ' + IC.pin + ' ' + esc(t.new_address) + '</div>';
+      tplFields += '<div class="tpl-field"><span class="tpl-lbl">New Address</span><span class="tpl-val">' + IC.pin + ' ' + esc(t.new_address) + '</span></div>';
     }
     if (t.video_url) {
-      problemMeta += '<div class="desk-bubble-detail">' + IC.video + ' <strong>Unboxing Video Proof Attached</strong></div>';
+      tplFields += '<div class="tpl-field"><span class="tpl-lbl">Video Proof</span><span class="tpl-val">' + IC.video + ' Attached</span></div>';
     }
-    if (imagesHtml) {
-      problemMeta += imagesHtml;
-    }
-    problemMeta += bubbleMediaHtml(mediaLoose, '', false);
+    var mediaLooseHtml = bubbleMediaHtml(mediaLoose, '', false);
+    var tplMedia = (imagesHtml || mediaLooseHtml)
+      ? '<div class="tpl-field tpl-field-media"><span class="tpl-lbl">Attachments</span><div class="tpl-val">' + imagesHtml + mediaLooseHtml + '</div></div>'
+      : '';
 
-    // Always render initial customer problem as the conversation starter
-    threadHtml += '<div class="desk-msg-row cust-row">'
+    // The raised event is thread entry #0 (supportService seeds it there), so it
+    // is pulled out of the loop and printed above the record card. Where the row
+    // predates that seeding, the ticket's own created_at fills in.
+    var raisedIdx = -1;
+    for (var ri = 0; ri < rawThread.length; ri++) {
+      if (rawThread[ri] && rawThread[ri].kind === 'event' && /raised/i.test(String(rawThread[ri].text || ''))) { raisedIdx = ri; break; }
+    }
+    var raisedAt = raisedIdx >= 0 ? rawThread[raisedIdx].at : t.created_at;
+    var raisedHtml = raisedIdx >= 0
+      ? '<div class="desk-ev">' + esc(rawThread[raisedIdx].text) + ' &middot; ' + fmtTime(rawThread[raisedIdx].at) + '</div>'
+      : (t.created_at ? '<div class="desk-ev">Ticket raised &middot; ' + fmtTime(t.created_at) + '</div>' : '');
+
+    // The initial issue is a record, not a chat bubble: black caption bar, then
+    // one labelled row per field, so the classification the head band used to
+    // carry sits with the customer's own words. Channel and message count live in
+    // the head; repeating them here would print the same fact twice.
+    threadHtml += raisedHtml;
+    threadHtml += '<div class="desk-msg-row cust-row desk-issue-row">'
       + '<div class="desk-chat-avatar cust" title="' + esc(custName) + '">' + esc(custInitials) + '</div>'
-      + '<div class="desk-msg-content">'
-      +   '<div class="desk-msg-sender">'
-      +     '<span class="sender-name">' + esc(custName) + '</span>'
-      +     '<span class="sender-pill">Customer</span>'
-      +     '<span class="sender-tag-initial">Initial Issue</span>'
-      +     chBadge
-      +     '<span class="sender-time">' + fmtTime(t.created_at) + '</span>'
+      + '<div class="desk-issue-tpl">'
+      +   '<div class="desk-issue-tpl-head">'
+      +     '<span class="tpl-kicker">Initial Issue</span>'
+      +     '<span class="tpl-from">' + esc(custName) + '</span>'
+      +     (raisedAt ? '<span class="tpl-time">' + fmtTime(raisedAt) + '</span>' : '')
       +   '</div>'
-      +   '<div class="desk-msg-bubble cust-bubble">'
-      +     '<div class="bubble-text">' + problemText + '</div>'
-      +     problemMeta
-      +   '</div>'
+      +   '<div class="tpl-field"><span class="tpl-lbl">Category</span><span class="tpl-val"><strong>' + esc(t.reason_label || t.reason || 'General') + '</strong> &rsaquo; ' + esc(t.sub_label || t.sub || 'Inquiry') + '</span></div>'
+      +   '<div class="tpl-field"><span class="tpl-lbl">Message</span><div class="tpl-val tpl-msg">' + problemText + '</div></div>'
+      +   tplFields
+      +   tplMedia
       + '</div>'
       + '</div>';
 
     // Follow-up thread messages
     rawThread.forEach(function (m, idx) {
-      if (idx === problemIdx) return;
+      if (idx === problemIdx || idx === raisedIdx) return;
       if (m.kind === 'event') {
-        threadHtml += '<div class="desk-ev"><span class="ev-dot">&bull;</span> ' + esc(m.text) + ' &middot; ' + fmtTime(m.at) + '</div>';
+        threadHtml += '<div class="desk-ev">' + esc(m.text) + ' &middot; ' + fmtTime(m.at) + '</div>';
       } else if (m.role === 'customer') {
         var custMedia = anchored[idx] || [];
         threadHtml += '<div class="desk-msg-row cust-row">'
@@ -1110,6 +1114,12 @@
           + '</div>';
       }
     });
+
+    // Updated-at lives in the thread rather than the head band. Closed tickets
+    // skip it: their resolution row already stamps the final write.
+    if (t.status !== 'closed' && t.updated_at) {
+      threadHtml += '<div class="desk-ev">Last updated &middot; ' + fmtTime(t.updated_at) + '</div>';
+    }
 
     if (t.status === 'closed' && t.resolution_label) {
       threadHtml += '<div class="desk-ev desk-ev-closed">'
@@ -1171,14 +1181,10 @@
         + '</div>';
     }
 
+    // The ticket bar lives here now: one band heading the card instead of a
+    // separate card above the split.
     return '<div class="desk-card desk-issue-card desk-merged-card">'
-      + '<div class="desk-card-head">'
-      +   '<div class="desk-card-title">' + headIcon(IC.chat) + ' Conversation</div>'
-      +   '<div class="desk-card-head-right" style="display:flex;align-items:center;gap:6px">'
-      +     (d.requestKey ? '<span class="desk-pill-badge pill-request">Action Required</span>' : '')
-      +     '<span class="desk-tag">' + totalMsgCount + ' ' + (totalMsgCount === 1 ? 'message' : 'messages') + '</span>'
-      +   '</div>'
-      + '</div>'
+      + unifiedTicketHeader(d, t, totalMsgCount)
       + approveHtml
       + '<div class="desk-thread-wrap">'
       +   '<div class="desk-thread" id="DeskThread">' + threadHtml + '</div>'
@@ -1235,12 +1241,23 @@
     var r = d.risk || { level: 'Low', factors: [] };
     var econ = d.econ || { rows: [], tip: '' };
     var riskLvl = String(r.level || 'Low').toLowerCase();
-    return '<div class="desk-card desk-risk-card">'
-      + '<div class="desk-card-head">'
-      +   '<div class="desk-card-title">' + headIcon(IC.chart) + ' Economic Cost &amp; Risk</div>'
-      +   '<span class="desk-pill risk-' + esc(riskLvl) + '">' + esc(r.level || 'Low') + ' Risk</span>'
+    var isExpanded = !!S.riskExpanded;
+    return '<div class="desk-card desk-risk-card' + (isExpanded ? ' is-expanded' : ' is-collapsed') + '" id="DeskRiskCard">'
+      + '<div class="desk-card-head desk-collapsible-bar" onclick="DESK.toggleRiskCard()" role="button" tabindex="0" onkeydown="if(event.key===\'Enter\'||event.key===\' \'){event.preventDefault();DESK.toggleRiskCard();}" title="Click to ' + (isExpanded ? 'collapse' : 'expand') + ' economic cost &amp; risk">'
+      +   '<div class="desk-card-title">' + headIcon(IC.chart) + ' Economic Cost &amp; Risk'
+      +     '<span class="desk-collapse-hint">' + (isExpanded ? 'Click to collapse' : 'Click to expand') + '</span>'
+      +   '</div>'
+      +   '<div class="desk-order-bar-actions">'
+      // The risk level moved into the body head; the bar carries only the
+      // arrow so it stays one line at every rail width.
+      +     '<span class="desk-collapse-arrow">' + IC.chevron + '</span>'
+      +   '</div>'
       + '</div>'
-      + '<div class="desk-risk-factors">' + (r.factors || []).map(function (f) { return '<span class="desk-tag">' + esc(f) + '</span>'; }).join('') + '</div>'
+      // Body wrapper so the risk card takes the same bar + body insets as the
+      // three collapsible rail cards instead of .desk-card's own padding.
+      + '<div class="desk-risk-body">'
+      +   '<div class="desk-risk-head"><span class="desk-pill risk-' + esc(riskLvl) + '">' + esc(r.level || 'Low') + ' Risk</span></div>'
+      +   '<div class="desk-risk-factors">' + (r.factors || []).map(function (f) { return '<span class="desk-tag">' + esc(f) + '</span>'; }).join('') + '</div>'
       + ((econ.rows && econ.rows.length) ? (
           '<table class="desk-econ"><thead><tr><th>Resolution Route</th><th>Est. Cost</th><th>Rationale</th></tr></thead><tbody>'
           + econ.rows.map(function (row) {
@@ -1249,6 +1266,7 @@
           + '</tbody></table>'
         ) : '')
       + (econ.tip ? '<div class="desk-tip">' + IC.bulb + ' <strong>Tip:</strong> ' + esc(econ.tip) + '</div>' : '')
+      + '</div>'
       + '</div>';
   }
 
@@ -1713,25 +1731,39 @@
   function openSettings(tab) {
     S.modal = { tab: tab || 'sla' };
     var ov = document.createElement('div');
-    ov.className = 'desk-modal-overlay';
+    ov.className = 'desk-modal-overlay desk-overlay-dock';
     ov.id = 'DeskModal';
-    ov.innerHTML = '<div class="desk-modal"><div class="desk-modal-head"><h2>Desk settings</h2>'
+    ov.innerHTML = '<div class="desk-modal desk-modal-dock"><div class="desk-modal-head"><h2>Desk settings</h2>'
       + '<button class="desk-btn-plain" onclick="DESK.closeModal()">Close</button></div>'
-      + '<div class="desk-modal-body" id="DeskSetBody"></div></div>';
+      + '<div class="desk-set-layout">'
+      +   '<nav class="desk-set-nav" id="DeskSetNav"></nav>'
+      +   '<div class="desk-set-pane desk-modal-body" id="DeskSetBody"></div>'
+      + '</div></div>';
     document.body.appendChild(ov);
+    positionDock(ov);
+    ov._dockResize = function () { positionDock(ov); };
+    window.addEventListener('resize', ov._dockResize);
     function onEsc(e) { if (e.key === 'Escape') closeModal(); }
     ov._escHandler = onEsc;
     document.addEventListener('keydown', onEsc);
     renderSettingsTab();
+  }
+  // The panel docks under the topbar; the bar wraps at narrow widths, so the
+  // offset is measured rather than hard-coded into the stylesheet.
+  function positionDock(ov) {
+    var tb = document.querySelector('.desk-topbar');
+    var top = tb ? Math.round(tb.getBoundingClientRect().bottom + 10) : 108;
+    ov.style.setProperty('--desk-dock-top', top + 'px');
   }
   function setTab(tab) { S.modal.tab = tab; renderSettingsTab(); }
   function renderSettingsTab() {
     var el = $('DeskSetBody');
     if (!el) return;
     var tabs = [['sla', 'SLA'], ['teams', 'Teams'], ['canned', 'Saved replies'], ['templates', 'Resolutions'], ['cost', 'Cost & risk'], ['portals', 'Portals & Shifts'], ['distribute', 'Distribution'], ['panalytics', 'Analytics'], ['logins', 'Logins'], ['whitelist', 'Access']];
-    var html = '<div class="desk-set-nav">'
-      + tabs.map(function (x) { return '<button class="desk-mode' + (S.modal.tab === x[0] ? ' active' : '') + '" onclick="DESK.setTab(\'' + x[0] + '\')">' + x[1] + '</button>'; }).join('')
-      + '</div>';
+    // Tabs live in their own rail element so the pane can scroll under it.
+    var nav = $('DeskSetNav');
+    if (nav) nav.innerHTML = tabs.map(function (x) { return '<button class="desk-mode' + (S.modal.tab === x[0] ? ' active' : '') + '" onclick="DESK.setTab(\'' + x[0] + '\')">' + x[1] + '</button>'; }).join('');
+    var html = '';
     var st = S.settings;
     if (S.modal.tab === 'sla') {
       html += '<div class="desk-form-grid">'
@@ -2639,6 +2671,7 @@
     var m = $('DeskModal');
     if (m) {
       if (m._escHandler) document.removeEventListener('keydown', m._escHandler);
+      if (m._dockResize) window.removeEventListener('resize', m._dockResize);
       m.remove();
     }
     S.modal = null;
@@ -3065,7 +3098,12 @@
     var a = S.analytics;
     if (!a) return '<div class="desk-loading"><span class="desk-spin"></span>Loading analytics\u2026</div>';
     var g = a.global || {};
-    var html = '<div class="desk-chips">' + chip(g.total_cnt, 'Total') + chip(g.open_cnt, 'Open') + chip(g.resolved_cnt, 'Resolved') + chip(g.unread_cnt, 'Unread') + chip(g.today_cnt, 'Today') + '</div>';
+    // The engine counts the storefront Help & Tickets lane only; say so, or the
+    // smaller totals read as lost data.
+    var html = (a.scope === 'website_help_tickets'
+      ? '<div class="desk-set-sub">Help &amp; Tickets (storefront) only \u2014 chat-widget and WhatsApp/Instagram tickets are excluded.</div>'
+      : '')
+      + '<div class="desk-chips">' + chip(g.total_cnt, 'Total') + chip(g.open_cnt, 'Open') + chip(g.resolved_cnt, 'Resolved') + chip(g.unread_cnt, 'Unread') + chip(g.today_cnt, 'Today') + '</div>';
     html += '<div class="desk-set-sec">Per portal</div><div class="desk-tblwrap"><table class="desk-tbl"><tr><th>Portal</th><th>Type</th><th>Shift</th><th>Live</th><th class="num">Total</th><th class="num">Open</th><th class="num">Resolved</th><th class="num">Unread</th><th class="num">Today</th></tr>';
     (a.portals || []).forEach(function (p) {
       html += '<tr><td>' + esc(p.name) + '</td><td><span class="desk-tag">' + esc(p.type) + '</span></td>'
@@ -3112,6 +3150,7 @@
     toggleCustomerInfo: toggleCustomerInfo,
     toggleOrderHistory: toggleOrderHistory,
     toggleReturnsExchanges: toggleReturnsExchanges,
+    toggleRiskCard: toggleRiskCard,
     openReturnPortal: openReturnPortal,
     toggleOrderRow: toggleOrderRow, reloadContext: reloadContext,
     setMode: setMode, setMsg: setMsg, useCanned: useCanned, sendComposer: sendComposer,

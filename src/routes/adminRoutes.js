@@ -5216,6 +5216,8 @@ function generateSlug(name) {
 // numbers and are portal-assigned at creation), and WhatsApp/Instagram rows are
 // already separated by channel, so both stay out of every bulk sweep.
 const ACCOUNTS_SCOPE_SQL = "channel = 'website' AND ticket_number NOT LIKE 'WDG-%'";
+// Same lane as ACCOUNTS_SCOPE_SQL, qualified for queries that alias the ticket table.
+const accountsScope = (alias) => ACCOUNTS_SCOPE_SQL.split(' AND ').map(p => `${alias}.${p.trim()}`).join(' AND ');
 
 // Helper to generate a random password
 function generatePassword(length = 10) {
@@ -6219,6 +6221,8 @@ router.post('/support-portals/rebalance', verifyToken, async (req, res) => {
 
 // Portal analytics — single endpoint returning all stats via aggregated SQL.
 // Memory-smart: never loads full ticket rows, only COUNT(*) aggregations.
+// Scope: the storefront Help & Tickets lane only (ACCOUNTS_SCOPE_SQL), so these
+// numbers describe the queue the desk actually shows instead of every channel.
 router.get('/support-portals/analytics', verifyToken, async (req, res) => {
     try {
         // 1) Per-portal stats + unassigned stats in ONE query using GROUPING SETS
@@ -6239,6 +6243,7 @@ router.get('/support-portals/analytics', verifyToken, async (req, res) => {
                 COUNT(*) FILTER (WHERE t.created_at >= CURRENT_DATE)::int AS today_cnt
             FROM support_tickets t
             LEFT JOIN support_portals p ON t.portal_id = p.id
+            WHERE ${accountsScope('t')}
             GROUP BY GROUPING SETS ((p.id, p.name, p.type, p.config, p.shift_start, p.shift_end, p.is_active, p.max_tickets), ())
             ORDER BY MIN(p.created_at) DESC NULLS LAST
         `);
@@ -6261,7 +6266,7 @@ router.get('/support-portals/analytics', verifyToken, async (req, res) => {
                 COUNT(*)::int AS cnt,
                 COUNT(*) FILTER (WHERE status = 'open')::int AS open_cnt
             FROM support_tickets
-            WHERE portal_id IS NULL
+            WHERE portal_id IS NULL AND ${ACCOUNTS_SCOPE_SQL}
             GROUP BY 1
             ORDER BY 1
         `);
@@ -6272,7 +6277,7 @@ router.get('/support-portals/analytics', verifyToken, async (req, res) => {
                 EXTRACT(HOUR FROM (created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata'))::int AS ist_hour,
                 COUNT(*)::int AS cnt
             FROM support_tickets
-            WHERE created_at >= (CURRENT_DATE AT TIME ZONE 'Asia/Kolkata')
+            WHERE created_at >= (CURRENT_DATE AT TIME ZONE 'Asia/Kolkata') AND ${ACCOUNTS_SCOPE_SQL}
             GROUP BY 1
             ORDER BY 1
         `);
@@ -6284,13 +6289,14 @@ router.get('/support-portals/analytics', verifyToken, async (req, res) => {
                 COUNT(*)::int AS cnt,
                 COUNT(*) FILTER (WHERE status = 'open')::int AS open_cnt
             FROM support_tickets
-            WHERE portal_id IS NULL AND created_at >= NOW() - INTERVAL '7 days'
+            WHERE portal_id IS NULL AND created_at >= NOW() - INTERVAL '7 days' AND ${ACCOUNTS_SCOPE_SQL}
             GROUP BY 1
             ORDER BY 1
         `);
 
         res.json({
             success: true,
+            scope: 'website_help_tickets',
             global: globalTotals,
             portals: portals.map(p => ({
                 id: p.portal_id,

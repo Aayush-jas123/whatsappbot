@@ -6,25 +6,30 @@
 
 :root {
   /* 1. Monochrome Palette & Hierarchy */
-  --desk-bg: #EAECF0;
+  /* Night substrate: the desk sits on near-black paper, not grey. The 28px
+     grid on body is registration furniture — faint lines, brighter dots where
+     the lines cross. The ink bars (--desk-ink) stay one step above it. */
+  --desk-night: #0B0C0E;
   --desk-card: #FFFFFF;
   --desk-card-sub: #F3F4F6;
   --desk-fill: #E5E7EB;
   --desk-fill-hover: #D1D5DB;
-  --desk-border: #D1D5DB;
-  --desk-border-strong: #9CA3AF;
+  --desk-border: #9CA3AF;
+  --desk-border-strong: #6B7280;
   --desk-ink: #111827;
-  --desk-sub: #4B5563;
-  --desk-muted: #6B7280;
-  --desk-hint: #9CA3AF;
-  --radius: 12px;
-  --radius-sm: 8px;
+  --desk-sub: #374151;
+  --desk-muted: #4B5563;
+  --desk-hint: #6B7280;
+  /* Square geometry: the desk reads as ruled plates, so no surface rounds off.
+     Only the two loading spinners keep a radius (see section 11). */
+  --radius: 0;
+  --radius-sm: 0;
 
   /* 2. Print-derived detail tokens. --hair rules are deliberately weaker
         than --desk-border so structure (gutters, dividers, fill rules) never
         competes with the boxes that hold content. */
-  --hair: rgba(17, 24, 39, 0.08);
-  --hair-strong: rgba(17, 24, 39, 0.16);
+  --hair: rgba(17, 24, 39, 0.14);
+  --hair-strong: rgba(17, 24, 39, 0.24);
   --mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
@@ -36,12 +41,16 @@ html, body {
 body {
   margin: 0;
   padding: 0;
-  background-color: var(--desk-bg);
-  /* Registration grid: hard-stop hairlines at 3% ink give the shell a
-     substrate to sit on. Flat lines only — no wash, no glow. */
+  background-color: var(--desk-night);
+  /* Registration grid: hard-stop 1px lines plus a dot on every crossing.
+     The radial is listed first so the dots sit on top of the lines; centring
+     it at 0.5px/0.5px puts it on the line crossing, and each tile paints one
+     quarter of that dot — the four neighbours complete it.
+     Flat lines only — no wash, no glow. */
   background-image:
-    linear-gradient(to right, rgba(17, 24, 39, 0.03) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(17, 24, 39, 0.03) 1px, transparent 1px);
+    radial-gradient(circle at 0.5px 0.5px, rgba(255, 255, 255, 0.14) 1px, transparent 1.6px),
+    linear-gradient(to right, rgba(255, 255, 255, 0.055) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.055) 1px, transparent 1px);
   background-size: 28px 28px;
   color: var(--desk-ink);
   font-family: 'Archivo', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
@@ -65,14 +74,15 @@ button, input, select, textarea {
   align-items: center;
   justify-content: center;
   padding: 20px;
-  background: var(--desk-bg);
+  /* transparent: the login card sits on the same night grid as the shell. */
+  background: transparent;
 }
 .desk-login-card {
   width: 100%;
   max-width: 380px;
   background: var(--desk-card);
   border: 1px solid var(--desk-border);
-  border-radius: 16px;
+  border-radius: 0;
   padding: 34px 30px;
   box-shadow: 0 4px 12px rgba(17, 24, 39, 0.04);
 }
@@ -170,7 +180,7 @@ button, input, select, textarea {
 .desk-btn-sm {
   padding: 5px 10px;
   font-size: 11px;
-  border-radius: 6px;
+  border-radius: 0;
 }
 .desk-btn-plain {
   background: none;
@@ -179,7 +189,7 @@ button, input, select, textarea {
   font-size: 12px;
   color: var(--desk-muted);
   padding: 6px 8px;
-  border-radius: 6px;
+  border-radius: 0;
   transition: all .12s ease;
 }
 .desk-btn-plain:hover {
@@ -224,10 +234,11 @@ button, input, select, textarea {
   margin-bottom: 14px;
   flex-shrink: 0;
   padding: 10px 18px;
-  background: #111827;
-  border: 1px solid #1F2937;
+  background: var(--desk-ink);
+  /* On the night substrate an ink edge is nothing, so the bar's frame is the
+     grey the panes use. No shadow: it was cast in ink onto near-black. */
+  border: 1px solid var(--desk-border-strong);
   border-radius: var(--radius);
-  box-shadow: 0 4px 14px rgba(17, 24, 39, 0.12);
   flex-wrap: wrap;
 }
 .desk-topbar-brand {
@@ -260,7 +271,7 @@ button, input, select, textarea {
   background: rgba(255, 255, 255, 0.12);
   border: 1px solid rgba(255, 255, 255, 0.18);
   padding: 2px 8px;
-  border-radius: 999px;
+  border-radius: 0;
   text-transform: lowercase;
 }
 .desk-topbar-actions {
@@ -270,75 +281,22 @@ button, input, select, textarea {
   flex-shrink: 0;
 }
 .desk-topbar-actions .desk-btn-plain {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   color: #D1D5DB;
   font-weight: 600;
   font-size: 12px;
   padding: 5px 10px;
-  border-radius: 6px;
+  border-radius: 0;
   transition: all .15s ease;
 }
+/* Leading glyph per action; stroke uses currentColor so it follows the text. */
+.desk-topbar-actions .desk-btn-plain svg { flex-shrink: 0; }
 .desk-topbar-actions .desk-btn-plain:hover {
   color: #FFFFFF;
   background: rgba(255, 255, 255, 0.12);
 }
-
-/* 1. Sleek Compact Horizontal KPI Strip inside Dark Header */
-.desk-kpi-strip {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  flex: 1;
-  justify-content: center;
-  padding: 0 4px;
-}
-.desk-kpi-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 3.5px 11px;
-  background: rgba(255, 255, 255, 0.08);
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  border-radius: 999px;
-  font-size: 11px;
-  transition: all .12s ease;
-  white-space: nowrap;
-}
-.desk-kpi-pill:hover {
-  background: rgba(255, 255, 255, 0.14);
-  border-color: rgba(255, 255, 255, 0.25);
-}
-/* Clickable pill (Logins today → Settings ▸ Logins) */
-.desk-kpi-click { cursor: pointer; }
-.desk-kpi-click:hover .val { text-decoration: underline; }
-.desk-kpi-pill .lbl {
-  color: #9CA3AF;
-  text-transform: uppercase;
-  font-weight: 700;
-  font-size: 9.5px;
-  letter-spacing: .04em;
-}
-.desk-kpi-pill .val {
-  font-family: 'JetBrains Mono', monospace;
-  font-weight: 800;
-  color: #FFFFFF;
-  font-size: 12px;
-}
-/* Weight 1: Past SLA high urgency badge (inverted solid white pill on dark bar) */
-.desk-kpi-pill.bad {
-  background: #FFFFFF;
-  border-color: #FFFFFF;
-  box-shadow: 0 0 10px rgba(255, 255, 255, 0.2);
-}
-.desk-kpi-pill.bad .lbl {
-  color: #4B5563;
-  font-weight: 800;
-}
-.desk-kpi-pill.bad .val {
-  color: #111827;
-  font-weight: 900;
-}
-.desk-kpis { display: none; }
 
 /* ---------- main layout ---------- */
 /* Fills every pixel left under the topbar; columns manage their own
@@ -371,8 +329,9 @@ button, input, select, textarea {
   box-shadow: 0 1px 2px rgba(17, 24, 39, 0.02);
 }
 .desk-queue-head {
-  padding: 10px 12px 0;
-  background: var(--desk-card);
+  /* Ink bar: the fill is the edge, so no bottom rule and symmetric padding. */
+  padding: 12px;
+  background: var(--desk-ink);
   flex-shrink: 0;
 }
 .desk-tabs {
@@ -446,7 +405,7 @@ button, input, select, textarea {
   height: 27px;
   padding: 3px 5px;
   border: 1px solid var(--desk-border);
-  border-radius: 6px;
+  border-radius: 0;
   font-size: 11px;
   background: var(--desk-fill);
   color: var(--desk-ink);
@@ -468,7 +427,8 @@ button, input, select, textarea {
 .desk-list {
   overflow-y: auto;
   flex: 1;
-  border-top: 1px solid var(--desk-border);
+  /* no border-top: the ink .desk-queue-head above is already the divider, and
+     a grey rule between a black band and a white list reads as dirt. */
   /* layout+paint keep the long-list perf win; `style`/`content` would scope
      the row index counters to each row and break the numbering. */
   contain: layout paint;
@@ -484,21 +444,22 @@ button, input, select, textarea {
   display: flex;
   flex-direction: column;
   gap: 3px;
-  background: var(--desk-card);
+  background: var(--desk-fill);
   contain: layout;
 }
 .desk-row:hover {
-  background: var(--desk-card-sub);
-  border-left-color: var(--desk-border-strong);
+  background: var(--desk-fill-hover);
+  border-left-color: var(--desk-ink);
 }
 
-/* Active Ticket Highlight: Subtle neutral fill (#F3F4F6) and 3px solid left accent */
+/* Active Ticket Highlight: the queue reads as grey rows, and the one you are
+   looking at is the white one - plus the 3px solid left accent. */
 .desk-row.selected {
-  background: var(--desk-fill);
+  background: var(--desk-card);
   border-left: 3px solid var(--desk-ink);
 }
 .desk-row.selected:hover {
-  background: var(--desk-fill-hover);
+  background: var(--desk-card-sub);
 }
 .desk-row.selected .desk-row-cust {
   font-weight: 800;
@@ -588,7 +549,7 @@ button, input, select, textarea {
   letter-spacing: .04em;
   text-transform: uppercase;
   padding: 1.5px 6.5px;
-  border-radius: 999px;
+  border-radius: 0;
   line-height: 1.25;
   display: inline-flex;
   align-items: center;
@@ -647,7 +608,7 @@ button, input, select, textarea {
    Solid fill: the portal stamped on the ticket row, i.e. its owner.
    Dotted rule: a shift portal claims it by created time only, so the row is
    still unowned and another distribution run can move it.
-   Dashed rule: no portal shows this ticket anywhere. */
+   Outlined italic text: no portal shows this ticket anywhere. */
 .pill-portal {
   background: var(--desk-fill);
   color: var(--desk-ink) !important;
@@ -669,11 +630,12 @@ button, input, select, textarea {
 .pill-portal-none {
   background: #FFFFFF;
   color: var(--desk-hint) !important;
-  border: 1px dashed var(--desk-border);
+  border: 1px solid var(--desk-border);
 }
 .desk-portal-note {
   font-size: 10px;
   font-weight: 600;
+  font-style: italic;
   color: var(--desk-muted);
   letter-spacing: .01em;
 }
@@ -685,7 +647,7 @@ button, input, select, textarea {
   letter-spacing: .05em;
   text-transform: uppercase;
   padding: 2.5px 7px;
-  border-radius: 999px;
+  border-radius: 0;
   background: var(--desk-fill);
   color: var(--desk-sub);
   border: 1px solid var(--desk-border);
@@ -693,7 +655,7 @@ button, input, select, textarea {
 .desk-pill {
   display: inline-block;
   padding: 4px 11px;
-  border-radius: 999px;
+  border-radius: 0;
   font-size: 10px;
   font-weight: 800;
   letter-spacing: .07em;
@@ -705,7 +667,7 @@ button, input, select, textarea {
   letter-spacing: .04em;
   text-transform: uppercase;
   padding: 1.5px 5.5px;
-  border-radius: 4px;
+  border-radius: 0;
   display: inline-flex;
   align-items: center;
   gap: 2.5px;
@@ -722,20 +684,20 @@ button, input, select, textarea {
   letter-spacing: .04em;
   text-transform: uppercase;
   padding: 1.5px 5.5px;
-  border-radius: 999px;
+  border-radius: 0;
   line-height: 1.2;
 }
 .desk-row-pri .pri-dot {
   width: 4.5px;
   height: 4.5px;
-  border-radius: 50%;
+  border-radius: 0;
   background: currentColor;
 }
 .desk-status-indicator {
   display: inline-block;
   width: 6px;
   height: 6px;
-  border-radius: 50%;
+  border-radius: 0;
   margin-right: 5px;
   vertical-align: 1px;
 }
@@ -746,7 +708,7 @@ button, input, select, textarea {
   display: inline-block;
   width: 6px;
   height: 6px;
-  border-radius: 50%;
+  border-radius: 0;
   margin-right: 5px;
   vertical-align: 1px;
 }
@@ -805,27 +767,34 @@ button, input, select, textarea {
 .desk-head-icon { display: inline-flex; align-items: center; justify-content: center; color: var(--desk-ink); }
 /* Stroke icons inherit currentColor; nudge inline glyphs onto the text baseline */
 .desk-section-subhead svg, .desk-tip svg, .desk-kv .v svg, .desk-note-header svg,
-.desk-approve-head .badge svg, .desk-bubble-detail svg, .desk-mode svg,
+.desk-approve-head .badge svg, .desk-mode svg,
 .desk-orow-chev svg, .desk-collapse-arrow svg, .desk-sub-section-title svg { vertical-align: middle; }
 .desk-empty-detail {
   padding: 60px 20px;
   text-align: center;
   color: var(--desk-muted);
-  border: 1px dashed var(--desk-border-strong);
+  border: 1px solid var(--desk-border-strong);
   border-radius: var(--radius);
   background: var(--desk-card);
 }
 
-/* 1. Unified Ticket Header — pinned while the detail column scrolls */
-.desk-unified-head {
+/* 1. Ticket head - the ticket bar folded into the conversation card's heading
+   band. The negative margins pull it flush with the card's own 20px/22px
+   padding, and sticky holds it there while the thread scrolls inside the card.
+   Its 14px bottom margin plus the thread wrap's own 14px reproduce the spacing
+   the old card head had.
+   top is the negative of the card's 20px padding-top: a scroll container clamps
+   a sticky child inside its own padding box, so top: 0 would leave a 20px strip
+   above the band with scrolled content showing through it. */
+.desk-ticket-head {
   position: sticky;
-  top: 0;
+  top: -20px;
   z-index: 6;
-  background: var(--desk-card);
-  border: 1px solid var(--desk-border);
-  border-radius: var(--radius);
-  padding: 13px 18px;
-  box-shadow: 0 1px 2px rgba(17, 24, 39, 0.02);
+  flex-shrink: 0;
+  /* Ink bar, same fill as the topbar and the rail bars. */
+  background: var(--desk-ink);
+  margin: -20px -22px 14px;
+  padding: 14px 18px 12px;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -851,7 +820,7 @@ button, input, select, textarea {
   padding: 2.5px 6px;
   background: var(--desk-fill);
   border: 1px solid var(--desk-border);
-  border-radius: 4px;
+  border-radius: 0;
   color: var(--desk-sub);
 }
 .desk-head-num {
@@ -879,32 +848,6 @@ button, input, select, textarea {
   text-transform: uppercase;
   letter-spacing: .05em;
   color: var(--desk-muted);
-}
-.desk-unified-head-meta {
-  display: flex;
-  align-items: center;
-  gap: 18px;
-  padding: 8px 12px;
-  background: var(--desk-card-sub);
-  border: 1px solid var(--desk-border);
-  border-radius: var(--radius-sm);
-  flex-wrap: wrap;
-}
-.desk-meta-item {
-  display: flex;
-  align-items: baseline;
-  gap: 6px;
-  font-size: 12px;
-}
-.desk-meta-item .lbl {
-  font-size: 10px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: .05em;
-  color: var(--desk-muted);
-}
-.desk-meta-item .val {
-  color: var(--desk-ink);
 }
 .desk-back-btn {
   display: inline-flex;
@@ -986,7 +929,7 @@ button, input, select, textarea {
 }
 .desk-customer-body {
   padding: 16px 18px;
-  max-height: 1200px;
+  max-height: 3000px;
   opacity: 1;
   overflow: visible;
   transition: max-height .35s cubic-bezier(0.4, 0, 0.2, 1), opacity .25s ease, padding .35s ease;
@@ -1036,70 +979,33 @@ button, input, select, textarea {
   color: var(--desk-ink);
   text-decoration: underline;
 }
-.desk-ci-stats-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 10px;
-  margin-top: 4px;
-  padding-top: 12px;
-  border-top: 1px dashed var(--desk-border-strong);
-}
-.desk-ci-stat-tile {
-  background: var(--desk-card);
-  border: 1px solid var(--desk-border);
-  border-radius: var(--radius-sm);
-  padding: 12px 8px;
-  text-align: center;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 2px;
-}
-.desk-ci-stat-tile .ci-stat-num {
-  font-family: 'JetBrains Mono', monospace;
-  font-size: 22px;
-  font-weight: 800;
-  color: var(--desk-ink);
-  line-height: 1.1;
-}
-.desk-ci-stat-tile .ci-stat-lbl {
-  font-size: 10px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: .06em;
-  color: var(--desk-muted);
-  margin-top: 2px;
-}
 .desk-ci-actions {
   display: flex;
   flex-direction: column;
   gap: 8px;
   margin-top: 12px;
 }
-.desk-btn-ci-outline {
+/* The WhatsApp action moved off the collapsed bar into this stacked column, so
+   it takes the same metrics as the button below it instead of the bar's
+   compact chip size. */
+.desk-ci-actions > .desk-btn {
   width: 100%;
+  box-sizing: border-box;
+  justify-content: center;
   padding: 10.5px 14px;
-  background: var(--desk-card);
-  color: var(--desk-ink);
-  border: 1.5px solid var(--desk-border-strong);
+  border-width: 1.5px;
   border-radius: var(--radius-sm);
   font-size: 11.5px;
   font-weight: 800;
   letter-spacing: .05em;
-  text-transform: uppercase;
-  cursor: pointer;
-  transition: all .15s ease;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  box-sizing: border-box;
+  /* An <a> inherits the body line-height while a <button> uses normal, which
+     made the relocated WhatsApp link taller than the two buttons under it. */
+  line-height: normal;
+  text-decoration: none;
 }
-.desk-btn-ci-outline:hover {
-  background: var(--desk-fill);
-  border-color: var(--desk-ink);
-  color: var(--desk-ink);
-}
+/* Order History has its own bar directly below the rail, so the Customer Info
+   body no longer carries a jump-to-orders button; only the ink resolve action
+   and the WhatsApp link stay. */
 .desk-btn-ci-solid {
   width: 100%;
   padding: 10.5px 14px;
@@ -1150,9 +1056,10 @@ button, input, select, textarea {
   background: var(--desk-fill);
 }
 
-/* ---------- Collapsible Order History & Returns / Exchanges Cards ---------- */
+/* ---------- Collapsible Rail Cards: Order History, Returns / Exchanges, Risk ---------- */
 .desk-order-card,
-.desk-returns-card {
+.desk-returns-card,
+.desk-risk-card {
   padding: 0;
   overflow: hidden;
   transition: border-color .15s ease, box-shadow .15s ease;
@@ -1163,24 +1070,72 @@ button, input, select, textarea {
   border-bottom: none;
   cursor: pointer;
   user-select: none;
-  background: var(--desk-card);
+  /* Rail bars read as black header strips over the white card body. */
+  background: var(--desk-ink);
   transition: background .15s ease;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  flex-wrap: wrap;
+  /* nowrap: while wrapping was allowed, the longest title plus a wide badge
+     pushed the whole actions group onto a second line at narrower rail
+     widths, which is what made the risk bar look like it carried data. */
+  flex-wrap: nowrap;
   gap: 10px;
 }
 .desk-collapsible-bar:hover {
-  background: var(--desk-fill);
+  background: #1F2937;
+}
+/* Anything the bar paints has to be inverted to sit on ink. The section
+   number chip, the orders pill and the returns count stay light on purpose:
+   they already read as chips against black. */
+.desk-collapsible-bar > .desk-card-title {
+  color: #FFFFFF;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.desk-collapsible-bar > .desk-order-bar-actions {
+  flex-shrink: 0;
+}
+.desk-collapsible-bar .desk-head-icon,
+.desk-collapsible-bar .desk-head-svg {
+  color: #FFFFFF;
+}
+/* order: 1 puts the hint after the title's leader rule instead of right behind
+   the heading, so "Click to expand" lands at the bar's right edge. The title is
+   the flex box that holds both, so the order applies inside it.
+   margin-left: 0 because the title's own 8px gap now provides the spacing. */
+.desk-collapsible-bar .desk-collapse-hint {
+  color: rgba(255, 255, 255, .62);
+  order: 1;
+  margin-left: 0;
+}
+/* Needs the same class depth as the base leader rule at the bottom of this
+   sheet, otherwise the light grey line wins over the translucent white. */
+.desk-card > .desk-card-head.desk-collapsible-bar .desk-card-title::after {
+  background: rgba(255, 255, 255, .22);
+}
+.desk-collapsible-bar .desk-collapse-arrow {
+  color: rgba(255, 255, 255, .85);
+}
+/* A rail bar's badge must not make that bar taller than the bars that carry
+   only the 22px arrow, so the pills share the arrow's box. */
+.desk-collapsible-bar .desk-pill {
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  padding-top: 0;
+  padding-bottom: 0;
+  line-height: 1;
 }
 .desk-order-card.is-expanded .desk-collapsible-bar,
-.desk-returns-card.is-expanded .desk-collapsible-bar {
+.desk-returns-card.is-expanded .desk-collapsible-bar,
+.desk-risk-card.is-expanded .desk-collapsible-bar {
   border-bottom: 1px solid var(--desk-border);
 }
 .desk-collapse-hint {
-  font-size: 10px;
-  font-weight: 600;
+  font-size: 11px;
+  font-weight: 700;
   color: var(--desk-muted);
   text-transform: none;
   letter-spacing: 0;
@@ -1200,7 +1155,7 @@ button, input, select, textarea {
   background: var(--desk-fill);
   border: 1px solid var(--desk-border);
   padding: 2px 7px;
-  border-radius: 4px;
+  border-radius: 0;
 }
 .desk-order-chip.price {
   font-weight: 800;
@@ -1217,11 +1172,13 @@ button, input, select, textarea {
   transition: transform .25s ease;
 }
 .desk-order-card.is-expanded .desk-collapse-arrow,
-.desk-returns-card.is-expanded .desk-collapse-arrow {
+.desk-returns-card.is-expanded .desk-collapse-arrow,
+.desk-risk-card.is-expanded .desk-collapse-arrow {
   transform: rotate(180deg);
 }
 .desk-order-body,
-.desk-returns-body {
+.desk-returns-body,
+.desk-risk-body {
   padding: 16px 18px;
   max-height: 3000px;
   opacity: 1;
@@ -1229,12 +1186,12 @@ button, input, select, textarea {
   transition: max-height .35s cubic-bezier(0.4, 0, 0.2, 1), opacity .25s ease, padding .35s ease;
   will-change: max-height, opacity;
 }
-.desk-returns-body {
-  padding: 12px 16px;
-  max-height: 1200px;
-}
+/* One ceiling for every collapsible body: the returns card used to carry its
+   own padding and a 1200px max-height here, so its rows sat 2px tighter than
+   the cards above it and its collapse animated against a different distance. */
 .desk-order-card.is-collapsed .desk-order-body,
-.desk-returns-card.is-collapsed .desk-returns-body {
+.desk-returns-card.is-collapsed .desk-returns-body,
+.desk-risk-card.is-collapsed .desk-risk-body {
   max-height: 0;
   opacity: 0;
   padding-top: 0;
@@ -1242,6 +1199,11 @@ button, input, select, textarea {
   overflow: hidden;
   pointer-events: none;
 }
+
+/* The risk card used to keep .desk-card's own 16px 18px padding and a plain
+   head, which inset its divider by 18px and made its border-to-content gap
+   40px against the other cards' 29px. It now joins the selector groups above
+   as a fourth collapsible card, so no risk-specific box model lives here. */
 
 /* ---------- Returns / Exchanges Portal Items (Monochrome) ---------- */
 .desk-head-svg {
@@ -1255,7 +1217,7 @@ button, input, select, textarea {
   min-width: 20px;
   height: 18px;
   padding: 0 6px;
-  border-radius: 999px;
+  border-radius: 0;
   font-family: 'JetBrains Mono', monospace;
   font-size: 10.5px;
   font-weight: 700;
@@ -1277,7 +1239,10 @@ button, input, select, textarea {
   background: var(--desk-card-sub);
   border: 1px solid var(--desk-border);
   border-radius: var(--radius-sm);
-  padding: 10px 12px;
+  padding: 9px 12px;
+  /* Same row text size as .desk-orow-head and .desk-history-row; without it the
+     row inherits the 14px page body size and any unsized child drifts. */
+  font-size: 12.5px;
   cursor: pointer;
   transition: background .15s ease, border-color .15s ease;
 }
@@ -1298,7 +1263,7 @@ button, input, select, textarea {
   letter-spacing: .05em;
   text-transform: uppercase;
   padding: 2px 7px;
-  border-radius: 4px;
+  border-radius: 0;
 }
 .desk-re-type.type-exchange {
   background: var(--desk-ink);
@@ -1316,7 +1281,7 @@ button, input, select, textarea {
   letter-spacing: .03em;
   text-transform: uppercase;
   padding: 2px 7px;
-  border-radius: 4px;
+  border-radius: 0;
 }
 .desk-re-status.status-active {
   background: var(--desk-card);
@@ -1333,7 +1298,7 @@ button, input, select, textarea {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
-  font-size: 12px;
+  font-size: 12.5px;
   color: var(--desk-sub);
 }
 .desk-re-ord {
@@ -1345,7 +1310,7 @@ button, input, select, textarea {
   font-size: 10.5px;
   font-weight: 600;
   padding: 1px 6px;
-  border-radius: 4px;
+  border-radius: 0;
   background: var(--desk-card);
   color: var(--desk-sub);
   border: 1px solid var(--desk-border);
@@ -1371,7 +1336,7 @@ button, input, select, textarea {
 .desk-re-items {
   margin-top: 7px;
   padding-top: 7px;
-  border-top: 1px dashed var(--desk-border);
+  border-top: 1px solid var(--desk-border);
   display: flex;
   flex-direction: column;
   gap: 3px;
@@ -1380,7 +1345,7 @@ button, input, select, textarea {
   display: flex;
   align-items: baseline;
   gap: 4px;
-  font-size: 12px;
+  font-size: 12.5px;
   line-height: 1.4;
 }
 .desk-re-name {
@@ -1419,7 +1384,7 @@ button, input, select, textarea {
   gap: 10px;
   margin-bottom: 12px;
   padding-bottom: 10px;
-  border-bottom: 1px dashed var(--desk-border-strong);
+  border-bottom: 1px solid var(--desk-border-strong);
 }
 .order-id-group {
   display: flex;
@@ -1486,6 +1451,18 @@ button, input, select, textarea {
   padding-top: 14px;
   margin-top: 4px;
 }
+/* Ticket order summary: the number, stage and price that used to sit on the
+   Order History bar now head its expanded body. */
+.desk-oh-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  margin-bottom: 12px;
+  background: var(--desk-fill);
+  border: 1px solid var(--desk-border);
+  border-radius: 0;
+}
 .desk-section-subhead {
   font-size: 11px;
   font-weight: 800;
@@ -1533,7 +1510,7 @@ button, input, select, textarea {
   color: #FFFFFF;
   font-size: 9px;
   padding: 1.5px 6px;
-  border-radius: 4px;
+  border-radius: 0;
   font-weight: 700;
   text-transform: uppercase;
 }
@@ -1572,7 +1549,7 @@ button, input, select, textarea {
 }
 .desk-orow.open .desk-orow-chev { transform: rotate(180deg); }
 .desk-orow-detail {
-  border-top: 1px dashed var(--desk-border-strong);
+  border-top: 1px solid var(--desk-border-strong);
   background: var(--desk-card);
   padding: 12px 14px;
 }
@@ -1586,7 +1563,7 @@ button, input, select, textarea {
 }
 .desk-ctx-skeleton .sk-line {
   height: 12px;
-  border-radius: 6px;
+  border-radius: 0;
   background: var(--desk-fill);
   animation: deskSkPulse 1.2s ease-in-out infinite;
 }
@@ -1619,7 +1596,7 @@ button, input, select, textarea {
   background: var(--desk-card-sub);
   border: 1px solid var(--desk-border);
   border-left: 3px solid var(--desk-ink);
-  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  border-radius: 0;
   padding: 12px 16px;
   margin-bottom: 14px;
 }
@@ -1679,7 +1656,7 @@ button, input, select, textarea {
   color: #FFFFFF;
   font-size: 10px;
   padding: 3px;
-  border-radius: 4px;
+  border-radius: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1688,7 +1665,7 @@ button, input, select, textarea {
 /* Action Approval Panel */
 .req-note {
   background: var(--desk-card-sub);
-  border: 1px dashed var(--desk-border-strong);
+  border: 1px solid var(--desk-border-strong);
   border-radius: var(--radius-sm);
   padding: 8px 12px;
   margin-bottom: 10px;
@@ -1717,7 +1694,7 @@ button, input, select, textarea {
   font-weight: 800;
   text-transform: uppercase;
   padding: 2px 7px;
-  border-radius: 4px;
+  border-radius: 0;
   letter-spacing: .04em;
 }
 .desk-approve-head .req-title {
@@ -1797,6 +1774,13 @@ button, input, select, textarea {
   letter-spacing: .06em;
   color: var(--desk-ink);
 }
+/* The risk level moved off the bar into the body, so it heads its own row. */
+.desk-risk-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
 .desk-risk-factors {
   display: flex;
   gap: 6px;
@@ -1860,11 +1844,13 @@ button, input, select, textarea {
 .desk-thread-wrap {
   margin-top: 14px;
   margin-bottom: 4px;
-  padding-top: 2px;
   flex: 1;
   display: flex;
   flex-direction: column;
-  min-height: 200px;
+  /* The floor is what the plate gets when there is nothing to grow into. At
+     200px the chat area measured 243px in the stacked (<=1240px) layout, which
+     is why it read as a strip rather than a conversation. */
+  min-height: max(320px, 42vh);
 }
 .desk-thread {
   display: flex;
@@ -1883,7 +1869,7 @@ button, input, select, textarea {
 }
 .desk-thread::-webkit-scrollbar-thumb {
   background: var(--desk-border-strong);
-  border-radius: 999px;
+  border-radius: 0;
 }
 .desk-msg-row {
   display: flex;
@@ -1904,7 +1890,7 @@ button, input, select, textarea {
 .desk-chat-avatar {
   width: 36px;
   height: 36px;
-  border-radius: 50%;
+  border-radius: 0;
   font-size: 12px;
   font-weight: 800;
   display: inline-flex;
@@ -1951,7 +1937,7 @@ button, input, select, textarea {
   font-weight: 800;
   text-transform: uppercase;
   padding: 1.5px 6px;
-  border-radius: 4px;
+  border-radius: 0;
   background: var(--desk-card-sub);
   color: var(--desk-muted);
   border: 1px solid var(--desk-border);
@@ -1961,17 +1947,6 @@ button, input, select, textarea {
   color: #FFFFFF;
   border-color: var(--desk-ink);
 }
-.desk-msg-sender .sender-tag-initial {
-  font-size: 9px;
-  font-weight: 800;
-  text-transform: uppercase;
-  padding: 1.5px 6px;
-  border-radius: 4px;
-  background: var(--desk-card);
-  color: var(--desk-ink);
-  border: 1px solid var(--desk-ink);
-  letter-spacing: .04em;
-}
 .desk-msg-sender .sender-time {
   font-size: 10px;
   color: var(--desk-hint);
@@ -1979,7 +1954,7 @@ button, input, select, textarea {
 }
 .desk-msg-bubble {
   padding: 13px 18px;
-  border-radius: 16px;
+  border-radius: 0;
   font-size: 13.5px;
   line-height: 1.55;
   white-space: pre-wrap;
@@ -1989,29 +1964,18 @@ button, input, select, textarea {
 .desk-msg-bubble.cust-bubble {
   background: var(--desk-card-sub);
   border: 1px solid var(--desk-border);
-  border-top-left-radius: 4px;
   color: var(--desk-ink);
 }
 .desk-msg-bubble.agent-bubble {
   background: var(--desk-ink);
   color: #FFFFFF;
   border: 1px solid var(--desk-ink);
-  border-top-right-radius: 4px;
   box-shadow: 0 2px 5px rgba(17, 24, 39, 0.08);
-}
-.desk-bubble-detail {
-  margin-top: 10px;
-  padding: 8px 12px;
-  background: #FFFFFF;
-  border: 1px solid var(--desk-border);
-  border-radius: 8px;
-  font-size: 12px;
-  color: var(--desk-ink);
 }
 .desk-msg-note-box {
   width: 100%;
   background: var(--desk-card-sub);
-  border: 1px dashed var(--desk-border-strong);
+  border: 1px solid var(--desk-border-strong);
   border-radius: var(--radius-sm);
   padding: 10px 14px;
   box-sizing: border-box;
@@ -2039,7 +2003,7 @@ button, input, select, textarea {
   border: 1px solid var(--desk-border);
   font-size: 9px;
   padding: 1px 5px;
-  border-radius: 4px;
+  border-radius: 0;
 }
 .msg-author { font-weight: 600; }
 .desk-ev {
@@ -2048,7 +2012,7 @@ button, input, select, textarea {
   color: var(--desk-sub);
   background: var(--desk-fill);
   border: 1px solid var(--desk-border);
-  border-radius: 999px;
+  border-radius: 0;
   padding: 3px 12px;
 }
 .desk-ev-closed {
@@ -2083,7 +2047,7 @@ button, input, select, textarea {
 .desk-composer-modes { display: flex; gap: 6px; }
 .desk-mode {
   padding: 5px 12px;
-  border-radius: 999px;
+  border-radius: 0;
   border: 1px solid var(--desk-border);
   background: var(--desk-card);
   font-size: 11px;
@@ -2239,7 +2203,7 @@ button, input, select, textarea {
 }
 .desk-modal {
   background: var(--desk-card);
-  border-radius: 16px;
+  border-radius: 0;
   width: 100%;
   max-width: 860px;
   max-height: 92vh;
@@ -2277,6 +2241,65 @@ button, input, select, textarea {
   flex-wrap: wrap;
   margin-bottom: 16px;
 }
+/* Settings docks under the topbar and fills the rest of the viewport.
+   --desk-dock-top is measured in JS because the bar wraps. */
+.desk-overlay-dock {
+  align-items: flex-start;
+  justify-content: stretch;
+  padding: var(--desk-dock-top, 108px) 14px 14px;
+}
+.desk-modal-dock {
+  max-width: none;
+  width: 100%;
+  height: calc(100vh - var(--desk-dock-top, 108px) - 14px);
+  max-height: none;
+  border-radius: var(--radius);
+}
+.desk-set-layout { flex: 1; min-height: 0; display: flex; }
+.desk-modal-dock .desk-set-nav {
+  flex: 0 0 208px;
+  flex-direction: column;
+  flex-wrap: nowrap;
+  align-items: stretch;
+  gap: 4px;
+  margin-bottom: 0;
+  padding: 12px;
+  border-right: 1px solid var(--desk-border);
+  background: var(--desk-card-sub);
+  overflow-y: auto;
+}
+.desk-modal-dock .desk-set-nav .desk-mode {
+  width: 100%;
+  text-align: left;
+  border-radius: var(--radius-sm);
+  padding: 8px 11px;
+}
+/* Vertical rail: the active marker becomes a left bar, not an underline. */
+.desk-modal-dock .desk-set-nav .desk-mode.active::after {
+  left: -1px;
+  right: auto;
+  top: 6px;
+  bottom: 6px;
+  width: 2px;
+  height: auto;
+}
+.desk-modal-dock .desk-set-pane { flex: 1; min-width: 0; }
+/* Capped tracks so a full-width panel shows several fields per row instead of
+   two 900px boxes; tables and lists still use the whole pane. */
+.desk-modal-dock .desk-form-grid {
+  grid-template-columns: repeat(auto-fit, minmax(240px, 380px));
+}
+@media (max-width: 760px) {
+  .desk-set-layout { flex-direction: column; }
+  .desk-modal-dock .desk-set-nav {
+    flex: 0 0 auto;
+    flex-direction: row;
+    flex-wrap: wrap;
+    border-right: none;
+    border-bottom: 1px solid var(--desk-border);
+  }
+  .desk-modal-dock .desk-set-nav .desk-mode { width: auto; }
+}
 .desk-form-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
@@ -2303,7 +2326,7 @@ button, input, select, textarea {
 }
 .desk-set-item {
   border: 1px solid var(--desk-border);
-  border-radius: 10px;
+  border-radius: 0;
   padding: 11px 13px;
   margin-bottom: 9px;
   background: var(--desk-card-sub);
@@ -2319,7 +2342,7 @@ button, input, select, textarea {
   min-width: 140px;
   padding: 7px 10px;
   border: 1px solid var(--desk-border);
-  border-radius: 6px;
+  border-radius: 0;
   font-size: 12.5px;
   font-family: inherit;
   background: #FFFFFF;
@@ -2341,7 +2364,7 @@ button, input, select, textarea {
 /* ---------- portal engine tabs (Portals & Shifts / Distribution / Analytics) ---------- */
 .desk-set-sec { font-size: 11px; font-weight: 800; text-transform: uppercase; letter-spacing: .06em; color: var(--desk-ink); margin: 18px 0 8px; padding-top: 14px; border-top: 1px solid var(--desk-border); }
 .desk-set-sec:first-of-type { border-top: none; padding-top: 0; }
-.desk-form-grid select { width: 100%; padding: 9px 11px; border: 1px solid var(--desk-border); border-radius: 9px; font-size: 13px; background: #fff; font-family: inherit; }
+.desk-form-grid select { width: 100%; padding: 9px 11px; border: 1px solid var(--desk-border); border-radius: 0; font-size: 13px; background: #fff; font-family: inherit; }
 .desk-tblwrap { overflow-x: auto; }
 .desk-tbl { width: 100%; border-collapse: collapse; font-size: 12.5px; }
 .desk-tbl th { text-align: left; font-size: 10.5px; text-transform: uppercase; letter-spacing: .05em; color: var(--desk-muted); padding: 6px 8px; border-bottom: 1px solid var(--desk-border); white-space: nowrap; }
@@ -2351,26 +2374,26 @@ button, input, select, textarea {
 .desk-tbl .acts .desk-btn-plain { padding: 3px 6px; font-size: 11px; }
 .desk-btn-plain.danger { color: var(--desk-ink); font-weight: 800; text-decoration: underline; }
 .desk-util { display: flex; align-items: center; gap: 6px; }
-.desk-util .track { display: block; width: 52px; height: 6px; background: #efefec; border-radius: 3px; }
-.desk-util i { display: block; height: 6px; background: var(--desk-ink); border-radius: 3px; max-width: 100%; }
+.desk-util .track { display: block; width: 52px; height: 6px; background: #efefec; border-radius: 0; }
+.desk-util i { display: block; height: 6px; background: var(--desk-ink); border-radius: 0; max-width: 100%; }
 .desk-chips { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
-.desk-chip { border: 1px solid var(--desk-border); border-radius: 10px; padding: 8px 13px; background: #fafaf8; }
+.desk-chip { border: 1px solid var(--desk-border); border-radius: 0; padding: 8px 13px; background: #fafaf8; }
 .desk-chip b { display: block; font-size: 17px; }
 .desk-chip span { font-size: 10.5px; text-transform: uppercase; letter-spacing: .05em; color: var(--desk-muted); }
 .desk-hours { display: flex; align-items: flex-end; gap: 2px; height: 64px; margin-bottom: 2px; }
-.desk-hours .b { flex: 1; background: var(--desk-ink); border-radius: 2px 2px 0 0; min-height: 2px; opacity: .85; }
+.desk-hours .b { flex: 1; background: var(--desk-ink); border-radius: 0; min-height: 2px; opacity: .85; }
 .desk-hours-x { display: flex; justify-content: space-between; font-size: 10px; color: var(--desk-hint); margin-bottom: 10px; }
 /* Logins tab: daily bars (count above, MM-DD below), same ink language as .desk-hours */
 .desk-login-bars { display: flex; align-items: flex-end; gap: 4px; height: 96px; margin-bottom: 2px; }
 .desk-login-bar { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; height: 100%; min-width: 0; gap: 2px; }
-.desk-login-bar .bar { width: 100%; max-width: 26px; background: var(--desk-ink); border-radius: 3px 3px 0 0; min-height: 2px; opacity: .85; }
+.desk-login-bar .bar { width: 100%; max-width: 26px; background: var(--desk-ink); border-radius: 0; min-height: 2px; opacity: .85; }
 .desk-login-bar .n { font-family: 'JetBrains Mono', monospace; font-size: 10px; font-weight: 700; color: var(--desk-ink); }
 .desk-login-bar .x { font-size: 9.5px; color: var(--desk-hint); white-space: nowrap; overflow: hidden; }
 .desk-check { display: inline-flex; align-items: center; gap: 7px; font-size: 12.5px; margin: 2px 14px 2px 0; }
 .desk-shift-row { display: flex; gap: 6px; align-items: center; margin-bottom: 6px; flex-wrap: wrap; }
-.desk-shift-row input { padding: 8px 10px; border: 1px solid var(--desk-border); border-radius: 8px; font-size: 12.5px; }
+.desk-shift-row input { padding: 8px 10px; border: 1px solid var(--desk-border); border-radius: 0; font-size: 12.5px; }
 .desk-shift-row input[data-s="name"] { flex: 1; min-width: 110px; }
-.desk-ro-note { background: var(--desk-fill); border: 1px solid var(--desk-border-strong); border-radius: 10px; padding: 9px 12px; font-size: 12px; margin-bottom: 10px; }
+.desk-ro-note { background: var(--desk-fill); border: 1px solid var(--desk-border-strong); border-radius: 0; padding: 9px 12px; font-size: 12px; margin-bottom: 10px; }
 .desk-tbl a, .desk-set-item a { color: var(--desk-ink); font-weight: 700; }
 
 .desk-toast {
@@ -2383,10 +2406,11 @@ button, input, select, textarea {
   font-size: 13px;
   font-weight: 600;
   padding: 10px 16px;
-  border-radius: 8px;
+  border-radius: 0;
   z-index: 400;
   box-shadow: 0 1px 0 rgba(17, 24, 39, 0.10), 0 10px 22px rgba(17, 24, 39, 0.16);
-  border: 1px solid #1F2937;
+  /* The toast is ink and so is the page now: the frame is what separates them. */
+  border: 1px solid var(--desk-border-strong);
   letter-spacing: .01em;
   animation: deskToastMove .28s cubic-bezier(.22, 1, .36, 1) both;
 }
@@ -2471,9 +2495,7 @@ button, input, select, textarea {
 .desk-card:hover,
 .desk-customer-info-card:hover,
 .desk-order-card:hover { box-shadow: 0 1px 0 var(--hair); border-color: var(--desk-ink); }
-.desk-ci-stat-tile,
 .desk-stat-tile { transition: border-color .15s ease, background .15s ease; }
-.desk-ci-stat-tile:hover,
 .desk-stat-tile:hover { border-color: var(--desk-ink); background: var(--desk-card); }
 .desk-history-row { transition: border-color .12s ease, transform .12s ease, background .12s ease; }
 .desk-history-row:hover { transform: translateX(2px); }
@@ -2489,8 +2511,10 @@ button, input, select, textarea {
 .desk-detail::-webkit-scrollbar-track,
 .desk-context-col::-webkit-scrollbar-track,
 .desk-thread::-webkit-scrollbar-track { background: transparent; }
+/* The thumb's border is an inset against whatever the region scrolls over, and
+   both of these columns are transparent: the substrate is the night page. */
 .desk-detail::-webkit-scrollbar-thumb,
-.desk-context-col::-webkit-scrollbar-thumb { background: var(--desk-border-strong); border-radius: 999px; border: 2px solid var(--desk-bg); }
+.desk-context-col::-webkit-scrollbar-thumb { background: var(--desk-border-strong); border-radius: 0; border: 2px solid var(--desk-night); }
 .desk-detail::-webkit-scrollbar-thumb:hover,
 .desk-context-col::-webkit-scrollbar-thumb:hover { background: var(--desk-muted); }
 
@@ -2516,7 +2540,6 @@ input, textarea { caret-color: var(--desk-ink); }
 .desk-btn:focus-visible,
 .desk-btn-plain:focus-visible,
 .desk-btn-ci-solid:focus-visible,
-.desk-btn-ci-outline:focus-visible,
 .desk-select:focus-visible {
   outline: 1px solid var(--desk-ink);
   outline-offset: 2px;
@@ -2572,8 +2595,9 @@ input, textarea { caret-color: var(--desk-ink); }
 .desk-list::-webkit-scrollbar-track { background: transparent; }
 .desk-list::-webkit-scrollbar-thumb {
   background: var(--desk-border-strong);
-  border-radius: 999px;
-  border: 2px solid var(--desk-card);
+  border-radius: 0;
+  /* the thumb's inset has to match the rows it scrolls over, not the pane */
+  border: 2px solid var(--desk-fill);
 }
 .desk-list::-webkit-scrollbar-thumb:hover { background: var(--desk-muted); }
 
@@ -2594,7 +2618,7 @@ input, textarea { caret-color: var(--desk-ink); }
   color: var(--desk-sub);
   background: #FFFFFF;
   border: 1px solid var(--desk-border-strong);
-  border-radius: 4px;
+  border-radius: 0;
   padding: 0 4px;
 }
 /* The rule that runs out to the card edge is what makes the head a head. */
@@ -2611,7 +2635,7 @@ input, textarea { caret-color: var(--desk-ink); }
   height: 21px;
   flex: none;
   border: 1px solid var(--desk-border);
-  border-radius: 5px;
+  border-radius: 0;
   background: var(--desk-card-sub);
 }
 .desk-section-subhead::before,
@@ -2626,22 +2650,22 @@ input, textarea { caret-color: var(--desk-ink); }
 }
 
 /* ---------- 3. Ticket header ---------- */
-/* Corner registration ticks frame the pinned header. */
-.desk-unified-head::before,
-.desk-unified-head::after {
+/* Corner registration ticks frame the pinned head band. */
+.desk-ticket-head::before,
+.desk-ticket-head::after {
   content: '';
   position: absolute;
   width: 9px;
   height: 9px;
   pointer-events: none;
 }
-.desk-unified-head::before {
+.desk-ticket-head::before {
   top: 5px;
   left: 5px;
   border-top: 1px solid var(--desk-border-strong);
   border-left: 1px solid var(--desk-border-strong);
 }
-.desk-unified-head::after {
+.desk-ticket-head::after {
   bottom: 5px;
   right: 5px;
   border-bottom: 1px solid var(--desk-border-strong);
@@ -2657,30 +2681,20 @@ input, textarea { caret-color: var(--desk-ink); }
   padding-bottom: 1px;
   border-bottom: 2px solid var(--desk-ink);
 }
-.desk-unified-head-meta { padding: 9px 14px; gap: 14px; }
-.desk-meta-item { font-variant-numeric: tabular-nums; }
-.desk-meta-item + .desk-meta-item {
-  border-left: 1px solid var(--hair-strong);
-  padding-left: 14px;
-}
 
 /* ---------- 4. Conversation thread ---------- */
 .desk-thread { row-gap: 16px; }
 .desk-msg-bubble {
-  border-radius: 10px;
+  border-radius: 0;
   box-shadow: none;
   letter-spacing: .005em;
 }
-.desk-msg-bubble.cust-bubble { border-top-left-radius: 2px; }
-.desk-msg-bubble.agent-bubble {
-  border-top-right-radius: 2px;
-  box-shadow: none;
-}
+.desk-msg-bubble.agent-bubble { box-shadow: none; }
 /* Square hairline avatars: monogram plates, not profile bubbles. */
 .desk-chat-avatar {
   width: 34px;
   height: 34px;
-  border-radius: 7px;
+  border-radius: 0;
   font-family: var(--mono);
   font-size: 11.5px;
   letter-spacing: 0;
@@ -2711,7 +2725,6 @@ input, textarea { caret-color: var(--desk-ink); }
   height: 1px;
   background: var(--desk-border);
 }
-.desk-ev .ev-dot { display: none; }
 .desk-ev-closed {
   font-size: 12px;
   letter-spacing: .01em;
@@ -2799,7 +2812,7 @@ input, textarea { caret-color: var(--desk-ink); }
   font-weight: 700;
   color: #FFFFFF;
   background: rgba(17, 24, 39, 0.78);
-  border-radius: 3px;
+  border-radius: 0;
   padding: 1px 4px;
   line-height: 1.3;
 }
@@ -2842,19 +2855,11 @@ input, textarea { caret-color: var(--desk-ink); }
   right: 0;
   height: 3px;
   background: var(--desk-ink);
-  border-radius: 16px 16px 0 0;
+  border-radius: 0;
 }
 .desk-login-card h1 { letter-spacing: .01em; }
 
-/* ---------- 10. Dark bar & metric leaders ---------- */
-/* Each KPI reads as a two-part label: caption | figure, split by a hairline
-   that is weaker than the pill's own border. */
-.desk-kpi-pill .lbl {
-  padding-right: 7px;
-  border-right: 1px solid rgba(255, 255, 255, 0.16);
-}
-.desk-kpi-pill .val { font-variant-numeric: tabular-nums; }
-.desk-kpi-pill.bad .lbl { border-right-color: rgba(17, 24, 39, 0.18); }
+/* ---------- 10. Metric leaders ---------- */
 .desk-ch-badge { font-family: var(--mono); font-weight: 500; }
 /* Dotted leader under each customer row: label left, figure right, rule
    between them — the catalogue-index device. */
@@ -2915,7 +2920,7 @@ input, textarea { caret-color: var(--desk-ink); }
 .desk-acc-field select {
   padding: 7px 9px;
   border: 1px solid var(--desk-border);
-  border-radius: 8px;
+  border-radius: 0;
   font-size: 12.5px;
   text-transform: none;
   letter-spacing: 0;
@@ -2981,7 +2986,7 @@ input, textarea { caret-color: var(--desk-ink); }
 .desk-acc-filter select {
   padding: 6px 9px;
   border: 1px solid var(--desk-border);
-  border-radius: 8px;
+  border-radius: 0;
   font-size: 12.5px;
   background: #fff;
   font-family: inherit;
@@ -3017,7 +3022,7 @@ input, textarea { caret-color: var(--desk-ink); }
   min-height: 76px;
   padding: 9px 11px;
   border: 1px solid var(--desk-border);
-  border-radius: 9px;
+  border-radius: 0;
   font-family: var(--mono);
   font-size: 12px;
   line-height: 1.5;
@@ -3064,7 +3069,7 @@ input, textarea { caret-color: var(--desk-ink); }
   .desk-shell { height: auto; min-height: 100dvh; }
   .desk-main { flex: initial; }
   .desk-detail { overflow: visible; min-height: 0; }
-  .desk-unified-head { position: static; }
+  .desk-ticket-head { position: static; margin-top: 0; }
   .desk-context-col { overflow: visible; }
   .desk-merged-card { min-height: 520px; }
 }
@@ -3077,8 +3082,8 @@ input, textarea { caret-color: var(--desk-ink); }
   align-items: center;
   gap: 6px;
   padding: 6px 12px;
-  border: 1px dashed var(--desk-border-strong);
-  border-radius: 999px;
+  border: 1px solid var(--desk-border-strong);
+  border-radius: 0;
   background: var(--desk-card);
   color: var(--desk-sub);
   font-size: 11px;
@@ -3104,11 +3109,13 @@ input, textarea { caret-color: var(--desk-ink); }
   background: var(--desk-card);
   max-width: 240px;
 }
-.desk-media-chip.st-failed { border-style: dashed; border-color: var(--desk-border-strong); }
+/* Solid rule, darkened: the chip is square now, so weight carries the state
+   that the dash pattern used to hint at. The Failed label says it outright. */
+.desk-media-chip.st-failed { border-style: solid; border-color: var(--desk-ink); }
 .desk-chip-thumb {
   position: relative;
   width: 40px; height: 40px; flex-shrink: 0;
-  border-radius: 6px; overflow: hidden;
+  border-radius: 0; overflow: hidden;
   border: 1px solid var(--desk-border);
   background: var(--desk-card-sub);
   display: inline-flex; align-items: center; justify-content: center;
@@ -3126,7 +3133,7 @@ input, textarea { caret-color: var(--desk-ink); }
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 150px;
 }
 .desk-chip-bar {
-  height: 4px; border-radius: 2px; background: var(--desk-fill); overflow: hidden;
+  height: 4px; border-radius: 0; background: var(--desk-fill); overflow: hidden;
   display: none;
 }
 .desk-media-chip.st-uploading .desk-chip-bar { display: block; }
@@ -3140,7 +3147,7 @@ input, textarea { caret-color: var(--desk-ink); }
 .desk-chip-retry {
   border: 1px solid var(--desk-border-strong); background: var(--desk-card);
   color: var(--desk-ink); font-size: 10px; font-weight: 700; text-transform: uppercase;
-  letter-spacing: .04em; border-radius: 6px; padding: 3px 7px; cursor: pointer;
+  letter-spacing: .04em; border-radius: 0; padding: 3px 7px; cursor: pointer;
 }
 .desk-chip-retry:hover { background: var(--desk-ink); color: #FFFFFF; }
 .desk-chip-x {
@@ -3163,7 +3170,7 @@ input, textarea { caret-color: var(--desk-ink); }
   background: var(--desk-card-sub);
   border: 1px solid var(--desk-border);
   border-bottom: none;
-  border-radius: 10px 10px 0 0;
+  border-radius: 0;
   color: var(--desk-ink);
 }
 .desk-msg-bubble.agent-bubble.desk-bubble-photos .bubble-text {
@@ -3173,7 +3180,7 @@ input, textarea { caret-color: var(--desk-ink); }
 .desk-mb {
   display: grid; gap: 3px;
   width: min(320px, 100%);
-  border-radius: 10px; overflow: hidden;
+  border-radius: 0; overflow: hidden;
   background: var(--desk-border-strong);
 }
 .desk-mb-2, .desk-mb-3, .desk-mb-4 { grid-template-columns: 1fr 1fr; }
@@ -3209,7 +3216,7 @@ input, textarea { caret-color: var(--desk-ink); }
 .desk-mb-receipt {
   position: absolute; right: 6px; bottom: 6px;
   display: inline-flex; align-items: center; gap: 5px;
-  padding: 3px 8px; border-radius: 999px;
+  padding: 3px 8px; border-radius: 0;
   background: rgba(17, 24, 39, 0.62); color: #FFFFFF;
   pointer-events: none;
 }
@@ -3228,13 +3235,13 @@ input, textarea { caret-color: var(--desk-ink); }
 /* viewer chrome: close, batch navigation, counter */
 .desk-lb-x {
   position: absolute; top: 18px; right: 20px;
-  width: 36px; height: 36px; border: 0; border-radius: 9px;
+  width: 36px; height: 36px; border: 0; border-radius: 0;
   background: rgba(255, 255, 255, 0.14); color: #FFFFFF;
   font-size: 20px; line-height: 1; cursor: pointer;
 }
 .desk-lb-nav {
   position: absolute; top: 50%; transform: translateY(-50%);
-  width: 40px; height: 56px; border: 0; border-radius: 10px;
+  width: 40px; height: 56px; border: 0; border-radius: 0;
   background: rgba(255, 255, 255, 0.12); color: #FFFFFF;
   font-size: 26px; line-height: 1; cursor: pointer;
 }
@@ -3256,3 +3263,258 @@ input, textarea { caret-color: var(--desk-ink); }
     scroll-behavior: auto !important;
   }
 }
+
+/* ---------- 12. Structure pass: square, ruled, one border weight system ----------
+   2px ink = the three workspace panes. 1px --desk-border = every box inside them.
+   --hair = dividers between rows. Shadows are gone; the border does the work. */
+.desk-queue, .desk-merged-card { border: 2px solid var(--desk-ink); box-shadow: none; }
+.desk-card, .desk-login-card { box-shadow: none; }
+/* The two ink bars (.desk-ticket-head, .desk-queue-head) carry no bottom rule:
+   their own fill is the divider against the white body under them. */
+.desk-thread-wrap {
+  border: 1px solid var(--desk-border);
+  background: var(--desk-card);
+  padding: 10px 12px;
+}
+/* White plate, so the customer bubble takes back the one step of fill it had
+   when the plate was grey; the agent bubble is ink and needs nothing. */
+.desk-msg-bubble.cust-bubble { background: var(--desk-card-sub); border: 1px solid var(--desk-border); }
+.desk-filters {
+  border: 1px solid var(--desk-border);
+  background: var(--desk-card-sub);
+  padding: 6px;
+}
+.desk-approve-head { border-bottom: 1px solid var(--desk-border); padding-bottom: 8px; }
+.desk-kv { border-bottom: 1px solid var(--hair); padding: 5px 0; }
+.desk-kv:last-child { border-bottom: none; }
+.desk-econ { border: 1px solid var(--desk-border); }
+.desk-econ td { border-bottom: 1px solid var(--hair); }
+.desk-ctx-skeleton .sk-line, .desk-ctx-skeleton .sk-block { border: 1px solid var(--desk-border); }
+
+/* The bar is ink, so the plate has to be light-on-dark. White glyph on
+   --desk-card-sub was painting an invisible square on four of five rail bars. */
+.desk-collapsible-bar .desk-head-icon {
+  background: rgba(255, 255, 255, 0.14);
+  border-color: rgba(255, 255, 255, 0.38);
+  color: #FFFFFF;
+}
+.desk-collapsible-bar .desk-head-icon svg { stroke-width: 2.4; }
+.desk-topbar-actions .desk-btn-plain {
+  color: #FFFFFF;
+  border: 1px solid rgba(255, 255, 255, 0.3);
+}
+.desk-user-tag { color: #FFFFFF; border-color: rgba(255, 255, 255, 0.45); }
+.desk-chat-avatar.cust { background: var(--desk-card); border: 1px solid var(--desk-ink); color: var(--desk-ink); }
+.desk-msg-sender .sender-pill { color: var(--desk-ink); border-color: var(--desk-border-strong); }
+.desk-card > .desk-card-head .desk-card-title::before { border-color: var(--desk-ink); color: var(--desk-ink); }
+
+/* ---------- Initial Issue record card ----------
+   The category, the customer's first message and the proof it came with are
+   one stamped record inside the thread, not a grey strip above it. */
+.desk-issue-tpl { flex: 1 1 auto; min-width: 0; background: var(--desk-card); border: 1px solid var(--desk-border-strong); }
+.desk-issue-tpl-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  background: var(--desk-ink);
+  color: #FFFFFF;
+  padding: 7px 12px;
+  font-family: var(--mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: .14em;
+  text-transform: uppercase;
+}
+.desk-issue-tpl-head .tpl-from { color: rgba(255, 255, 255, 0.82); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.desk-issue-tpl-head .tpl-time { margin-left: auto; color: rgba(255, 255, 255, 0.6); }
+.tpl-field { display: flex; align-items: baseline; gap: 12px; padding: 9px 12px; border-top: 1px solid var(--desk-border); font-size: 13px; }
+.desk-issue-tpl-head + .tpl-field { border-top: none; }
+.tpl-lbl {
+  flex: 0 0 104px;
+  font-family: var(--mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: .12em;
+  text-transform: uppercase;
+  color: var(--desk-muted);
+}
+.tpl-val { min-width: 0; color: var(--desk-ink); }
+.tpl-val strong { font-weight: 800; }
+.tpl-msg { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55; }
+.tpl-field-media { flex-direction: column; align-items: stretch; gap: 8px; }
+@media (max-width: 640px) { .tpl-field { flex-direction: column; gap: 3px; } .tpl-lbl { flex-basis: auto; } }
+
+/* ---------- 13. Night substrate + ink bars ----------
+   The page is near-black and the two workspace bars (.desk-ticket-head,
+   .desk-queue-head) run on the same --desk-ink fill as the topbar and the rail
+   bars. Everything this does to the foregrounds lives here, in one place, so
+   the rule is readable: inside an ink bar, text and rules invert, controls
+   stay light. Nothing below adds colour. */
+
+/* A 2px --desk-ink frame disappears against --desk-night. The outermost panes
+   keep their weight but move up to the grey, so the page edge still reads. */
+.desk-queue, .desk-merged-card { border-color: var(--desk-border-strong); }
+
+/* An ink bar owns the default foreground. Without this, anything inside the bar
+   that carries no plate of its own (a status the badge weights never list, a new
+   label) inherits body ink and vanishes into the fill. */
+.desk-ticket-head, .desk-queue-head { color: #FFFFFF; }
+
+/* --- ticket band --- */
+/* The queue head already set the rule for an ink bar: the controls and the
+   context chips are grey --desk-fill plates with ink type, because a white chip
+   on ink reads as a hole punched through the bar. The band now follows it in
+   one sweep - every pill, badge and tag it carries, both selects, the back
+   button. The channel badge is its own class rather than a .desk-pill variant,
+   so it is listed with them. !important on the type only outvotes the base
+   groups, which carry it themselves. background-color (not the shorthand) for
+   the chips, so nothing another section hangs on them is lost. */
+.desk-ticket-head::before,
+.desk-ticket-head::after { border-color: rgba(255, 255, 255, 0.45); }
+.desk-ticket-head .desk-head-num { color: #FFFFFF; border-bottom-color: #FFFFFF; }
+.desk-ticket-head .desk-ticket-tag { background-color: var(--desk-fill); border-color: var(--desk-fill); color: var(--desk-ink); }
+.desk-ticket-head .desk-control-lbl { color: rgba(255, 255, 255, 0.62); }
+.desk-ticket-head .desk-portal-note { color: rgba(255, 255, 255, 0.72); }
+.desk-ticket-head .desk-btn-plain { background-color: var(--desk-fill); color: var(--desk-ink); }
+.desk-ticket-head .desk-btn-plain:hover { background-color: var(--desk-fill-hover); color: var(--desk-ink); }
+.desk-ticket-head .desk-pill,
+.desk-ticket-head .desk-pill-badge,
+.desk-ticket-head .desk-ch-badge,
+.desk-ticket-head .desk-tag {
+  background-color: var(--desk-fill);
+  border: 1px solid var(--desk-border-strong);
+  color: var(--desk-ink) !important;
+}
+/* Grey at rest, white the moment you open it: the same pair the queue-head
+   selects use, so the two ink bars behave as one surface. */
+.desk-ticket-head .desk-select { background-color: var(--desk-fill); border-color: var(--desk-border-strong); }
+.desk-ticket-head .desk-select:hover,
+.desk-ticket-head .desk-select:focus { background-color: var(--desk-card); }
+
+/* --- queue head --- */
+.desk-queue-head::before { color: #FFFFFF; border-bottom-color: rgba(255, 255, 255, 0.22); }
+/* The head used to end on a rule and carry no bottom padding, so the filter row
+   needed its own 8px. Now the fill is the edge: drop it and the bar reads even.
+   The row's plate also goes inside the head - on ink the three selects are the
+   controls, so a filled box around them would only be a second frame.
+   (Settings keeps the plate because it sits on white.) */
+.desk-queue-head .desk-filters { margin-bottom: 0; padding: 0; background-color: transparent; border: none; }
+/* Controls inside the head are grey plates, not white ones: on an ink bar a
+   white field reads as a hole punched in it. The chosen tab keeps the white
+   plate, so the active state stays the brightest thing in the bar.
+   background-color, never the shorthand here: section 5 hangs the search
+   magnifier on .desk-search's background-image and a shorthand would drop it. */
+.desk-queue-head .desk-search { background-color: var(--desk-fill); border-color: var(--desk-border-strong); }
+.desk-queue-head .desk-search:hover { background-color: var(--desk-fill-hover); }
+.desk-queue-head .desk-search:focus { background-color: var(--desk-card); }
+.desk-queue-head .desk-filters select { background: var(--desk-fill); border-color: var(--desk-border-strong); }
+.desk-queue-head .desk-filters select:hover,
+.desk-queue-head .desk-filters select:focus { background: var(--desk-card); }
+.desk-queue-head .desk-tab { background: var(--desk-fill); border-color: var(--desk-border-strong); color: var(--desk-ink); }
+.desk-queue-head .desk-tab b { color: var(--desk-ink); }
+.desk-queue-head .desk-tab:hover { background: var(--desk-fill-hover); border-color: var(--desk-ink); }
+.desk-queue-head .desk-tab.active { background: #FFFFFF; border-color: #FFFFFF; color: var(--desk-ink); }
+.desk-queue-head .desk-tab.active b { color: var(--desk-ink); }
+
+/* --- queue rows: grey by default, white for the one you are in --- */
+/* The row fill flipped, so the three badges that used to be filled with that
+   very --desk-fill now sink into the row and step up to white - and back to
+   grey on the selected row, which is white. Two blocks, but a badge always
+   contrasts with whatever row it happens to sit on. The portal chip keeps its
+   meaning from the border: solid = assigned, dotted = shift claim. */
+.desk-row .pill-portal,
+.desk-row .pill-request,
+.desk-row .pill-stg-transit { background-color: var(--desk-card); }
+.desk-row.selected .pill-portal,
+.desk-row.selected .pill-request,
+.desk-row.selected .pill-stg-transit { background-color: var(--desk-fill); }
+/* Two greys were measured against white and fall under AA on grey - the gutter
+   index and the row timestamp - so both take a step darker. The selected row
+   already overrides each of these with a heavier rule. */
+.desk-row::before { color: var(--desk-muted); }
+.desk-row-time { color: var(--desk-muted); }
+
+/* --- the conversation box: one grey slab between the two ink bars --- */
+/* The band above and the footer below are both ink, so the middle no longer
+   needs a frame of its own: the chat plate drops its border and bleeds to the
+   card sides (cancelling the card's 22px horizontal padding) while its flex: 1
+   hands it every pixel between the two bars. It takes the same grey as the
+   card body, so the two read as one surface and the bubbles carry the
+   contrast instead of a plate competing with it. */
+.desk-merged-card { background: var(--desk-fill); }
+
+.desk-thread-wrap {
+  margin: 0 -22px;
+  /* 18px here plus the 4px the thread itself carries lands the bubbles on the
+     same 22px inset as the footer controls. */
+  padding: 14px 18px 8px;
+  border: none;
+  background: var(--desk-fill);
+}
+/* Grey on grey: three thread pieces were filled with the very --desk-fill this
+   slab now uses, so they move up a step and stay chips rather than flattening
+   into the background. */
+.desk-thread-wrap .desk-chat-avatar.cust { background: var(--desk-card); }
+.desk-thread-wrap .desk-ev { background: var(--desk-card-sub); border-color: var(--desk-border-strong); }
+.desk-thread-wrap .ask-tag { background: var(--desk-card-sub); }
+
+.desk-composer {
+  background: var(--desk-ink);
+  /* Bleed to the card frame the way the ticket band does (the card's own
+     padding is 20px 22px). margin-top stays auto so the footer keeps pinning
+     itself to the bottom of the flex column. */
+  margin: auto -22px -20px;
+  padding: 10px 22px 12px;
+  gap: 6px;
+  border-top: none;
+  /* Owns the default foreground for anything rendered into the footer. */
+  color: #FFFFFF;
+}
+/* Every control in the footer takes the same grey plate used inside the queue
+   head, so the ink fill carries grey controls rather than white ones. These
+   selectors score the same 0,2,0 as the base .desk-btn, so this block has to
+   stay last. background-color, never the shorthand: the base rules own other
+   background layers and a shorthand would reset them. */
+.desk-composer .desk-btn,
+.desk-composer .desk-btn-ghost,
+.desk-composer .desk-attach { background-color: var(--desk-fill); border-color: var(--desk-border-strong); color: var(--desk-ink); }
+.desk-composer .desk-btn:hover,
+.desk-composer .desk-btn-ghost:hover,
+.desk-composer .desk-attach:hover { background-color: var(--desk-fill-hover); border-color: var(--desk-ink); color: var(--desk-ink); }
+/* SEND keeps its emphasis from frame weight now that the hue is shared: it is
+   the only footer button framed in ink. :not() scores 0,3,0, so it outranks
+   the group above regardless of order. */
+.desk-composer .desk-btn:not(.desk-btn-ghost) { border-color: var(--desk-ink); }
+/* Mode segments and the writing surface follow the same grey, and both flip to
+   white the moment they are used, so composing still happens on a bright
+   field. The active mode pill stays ink-on-grey - its original look. */
+.desk-composer-modes { background-color: var(--desk-fill); border-color: var(--desk-border-strong); }
+.desk-composer-textarea { background-color: var(--desk-fill); }
+.desk-composer-textarea:focus { background-color: var(--desk-card); }
+/* The hint needs a step more weight once it sits on grey instead of white. */
+.desk-composer-textarea::placeholder { color: var(--desk-muted); }
+/* Matches the topbar: an ink surface flips the focus ring to white. */
+.desk-composer .desk-btn:focus-visible { outline-color: #FFFFFF; }
+/* Left light on purpose: the saved-reply select, the attachment chips and the
+   AI draft cards, which are reading surfaces rather than buttons. */
+
+/* --- footer compaction: the composer is a control strip, not a second pane --- */
+/* The two right-hand labels used to wrap onto two lines, and that second line
+   is most of the height the footer was carrying. nowrap plus one step smaller
+   keeps every button on a single line; the attach label joins it so the row
+   stays one height. */
+.desk-composer .desk-btn,
+.desk-composer .desk-attach { padding: 7px 12px; font-size: 11px; white-space: nowrap; }
+.desk-composer-actions { margin-top: 0; gap: 6px; }
+.desk-composer-toolbar { gap: 6px; }
+.desk-mode { padding: 4px 10px; }
+/* Two lines of drafting room is enough - the AI draft box and the media chips
+   only appear above it when they actually exist. */
+.desk-composer-textarea { min-height: 54px; padding: 8px 10px; font-size: 13px; }
+
+/* --- Customer Info: opens expanded, so its body reads as a grey plate --- */
+.desk-customer-info-card.is-expanded .desk-customer-body { background: var(--desk-fill); }
+/* The identity panel was filled one step off this grey, so it moves to white
+   and keeps reading as a surface instead of a smudge. Collapsed, the card stays
+   exactly as it was: the bar is ink and nothing below it shows. */
+.desk-customer-info-card.is-expanded .desk-ci-panel { background: var(--desk-card); }
