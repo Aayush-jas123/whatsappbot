@@ -174,7 +174,8 @@ router.get('/returns', async (req, res) => {
     }
 });
 
-// Retry a failed return
+// Retry a failed return — or one whose credit note the invoice refused
+// (status 'credit_unapplied').
 router.post('/returns/retry/:id', requireAdmin, async (req, res) => {
     try {
         const result = await zohoReturnService.retryReturn(parseInt(req.params.id));
@@ -182,6 +183,53 @@ router.post('/returns/retry/:id', requireAdmin, async (req, res) => {
     } catch (err) {
         console.error('❌ Zoho return retry error:', err.message);
         res.status(500).json({ error: 'Failed to retry return', detail: err.message });
+    }
+});
+
+// Drain credit notes that were raised but never applied. Dry run by default:
+// it reads the note and the LIVE invoice for every flagged row and reports what
+// it would apply. Pass orderIds to sweep rows the ledger still calls 'synced'
+// (the historical population a register scan finds), limit to override the
+// per-tick cap, dryRun=false to write.
+//
+// It does not refund. Anything sitting on a settled invoice comes back as
+// refundOwed, which is a money decision for a human.
+router.post('/returns/credit-sweep', requireAdmin, async (req, res) => {
+    try {
+        const dryRun = req.query.dryRun !== 'false' && req.body?.dryRun !== false;
+        const limit = Math.min(200, parseInt(req.body?.limit || req.query.limit || '40', 10) || 40);
+        const orderIds = Array.isArray(req.body?.orderIds)
+            ? req.body.orderIds.slice(0, 200)
+            : String(req.body?.orderIds || '').split(',').map(s => s.trim()).filter(Boolean);
+        const result = await zohoReturnService.sweepUnappliedCreditNotes({
+            dryRun, limit, orderIds: orderIds.length ? orderIds : null
+        });
+        res.json({ success: true, dryRun, ...result });
+    } catch (err) {
+        console.error('❌ Zoho credit-note sweep error:', err.message);
+        res.status(500).json({ error: 'Failed to sweep unapplied credit notes', detail: err.message });
+    }
+});
+
+// Plans (and, only with both env switches set, pays) the credit notes that no
+// invoice can absorb — the refund-owed population the sweep reports but never
+// settles. Dry run unless dryRun=false, and a write additionally requires
+// ZOHO_CREDIT_REFUND_ENABLED=true plus ZOHO_REFUND_FROM_ACCOUNT_ID, because this
+// records cash leaving a real bank account.
+router.post('/returns/credit-refund', requireAdmin, async (req, res) => {
+    try {
+        const dryRun = req.query.dryRun !== 'false' && req.body?.dryRun !== false;
+        const limit = Math.min(100, parseInt(req.body?.limit || req.query.limit || '20', 10) || 20);
+        const orderIds = Array.isArray(req.body?.orderIds)
+            ? req.body.orderIds.slice(0, 100)
+            : String(req.body?.orderIds || '').split(',').map(s => s.trim()).filter(Boolean);
+        const result = await zohoReturnService.settleCreditNotesByRefund({
+            dryRun, limit, orderIds: orderIds.length ? orderIds : null
+        });
+        res.json({ success: true, dryRun, ...result });
+    } catch (err) {
+        console.error('❌ Zoho credit-note refund error:', err.message);
+        res.status(500).json({ error: 'Failed to plan credit-note refunds', detail: err.message });
     }
 });
 

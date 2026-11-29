@@ -331,6 +331,45 @@ async function applyCreditNote(creditNoteId, invoiceId, amount) {
 }
 
 /**
+ * Pay a credit note out instead of spending it.
+ *
+ * Applying is the right move while the invoice still owes money. Once the
+ * invoice is settled the note can never be applied — the only thing that closes
+ * it is sending the money back, which Books records as a refund against a
+ * bank/cash account. `from_account_id` must be a real account id from the
+ * organisation's chart of accounts; guessing one posts a false cash movement,
+ * so callers have to supply it explicitly.
+ */
+async function refundCreditNote(creditNoteId, { amount, date, from_account_id, refund_mode = 'bank', reference_number, description }) {
+    const url = `${BOOKS_BASE()}/creditnotes/${creditNoteId}/refunds`;
+    const body = {
+        amount,
+        date: date || new Date().toISOString().split('T')[0],
+        refund_mode,
+        from_account_id
+    };
+    if (reference_number) body.reference_number = reference_number;
+    if (description) body.description = description;
+    return zohoRequest('post', url, body);
+}
+
+async function listCreditNoteRefunds(creditNoteId) {
+    const url = `${BOOKS_BASE()}/creditnotes/${creditNoteId}/refunds`;
+    const result = await zohoRequest('get', url);
+    return result.creditnote_refunds || [];
+}
+
+/**
+ * Void a credit note. Unlike an invoice, an unapplied note can be voided at any
+ * time — but voiding removes the customer's claim on the money, so it is only
+ * ever correct for a document that duplicates another one.
+ */
+async function voidCreditNote(creditNoteId) {
+    const url = `${BOOKS_BASE()}/creditnotes/${creditNoteId}/status/void`;
+    return zohoRequest('post', url);
+}
+
+/**
  * Search credit notes. Books filters `reference_number` and `search_text`
  * server-side (verified against production: reference_number=RTO-61484 returns
  * that one note, search_text=61484 returns every note naming the order), so a
@@ -686,6 +725,9 @@ module.exports = {
     createCreditNote,
     getCreditNote,
     applyCreditNote,
+    refundCreditNote,
+    listCreditNoteRefunds,
+    voidCreditNote,
     searchCreditNotes,
 
     // Invoice updates

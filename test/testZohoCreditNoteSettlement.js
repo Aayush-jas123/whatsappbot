@@ -1,0 +1,602 @@
+/**
+ * Offline regression test for the settled-invoice credit-note path.
+ * Run: node test/testZohoCreditNoteSettlement.js
+ *
+ * What it locks down — the actual meaning of "returns aren't registering in
+ * Zoho": a return on a PAID order produces a correct credit note that Books can
+ * never apply, because the invoice has no balance left to apply it against.
+ *
+ *  1. an invoice with nothing outstanding must not receive a doomed apply call;
+ *  2. the note must not be reported as `synced` either — it gets its own
+ *     `credit_unapplied` status so it stays findable and re-drivable;
+ *  3. an invoice that still owes money must be applied exactly as before;
+ *  4. the sweeper must fix case 3, leave case 1 alone as refund-owed, and must
+ *     never write to the ledger or move money during a dry run.
+ *
+ * No network: zohoService, zohoCodService and dbAdapter are stubbed.
+ */
+
+const assert = require('assert/strict');
+const zohoService = require('../src/services/zohoService');
+const zohoCodService = require('../src/services/zohoCodService');
+const { dbAdapter } = require('../src/database/db');
+const zohoReturnService = require('../src/services/zohoReturnService');
+
+const round2 = (n) => Math.round((parseFloat(n) || 0) * 100) / 100;
+
+let invoice;
+let notes;
+let calls;
+
+function makeInvoice({ settled = false, quantity = 1, rate = 1199, charge = 99 } = {}) {
+    const total = round2(rate * quantity + charge);
+    return {
+        invoice_id: 'INV-66628',
+        invoice_number: 'OFF/26-27/66628',
+        reference_number: '66628',
+        customer_id: 'CUST-1',
+        date: '2026-10-20',
+        // A paid order's invoice arrives here as `paid` with a zero balance;
+        // a due one as `overdue`/`sent` with the money still outstanding.
+        status: settled ? 'paid' : 'overdue',
+        is_inclusive_tax: true,
+        total,
+        credits_applied: 0,
+        balance: settled ? 0 : total,
+        line_items: [
+            {
+                item_id: 'ITEM-HENLEY',
+                name: 'HENLEY - 001 (GREY) - M',
+                sku: 'HENLEY-001-GREY-M',
+                quantity,
+                rate,
+                discount: 0,
+                item_total: round2(rate * quantity / 1.05),
+                taxes: [{ tax_name: 'IGST', rate: 5 }]
+            },
+            {
+                item_id: 'ITEM-SHIPPING',
+                name: 'Shipping',
+                description: 'Shipping for Order #66628',
+                quantity: 1,
+                rate: charge,
+                discount: 0,
+                item_total: round2(charge / 1.05),
+                taxes: [{ tax_name: 'IGST', rate: 5 }]
+            }
+        ]
+    };
+}
+
+function reset(options = {}) {
+    invoice = makeInvoice(options);
+    notes = [];
+    calls = { apply: [], update: [], refunds: [], writes: 0 };
+
+    zohoCodService.ensureInvoiceExists = async () => [{ ...invoice }];
+    zohoService.getInvoice = async () => ({ ...invoice });
+    // Every stub a check is allowed to override has to be restored here. The
+    // throttling checks below deliberately break getCreditNote; if reset()
+    // leaves that behind, the next section runs against a dead connection and
+    // reports a working feature as broken.
+    zohoService.getCreditNote = async (creditNoteId) => {
+        const note = notes.find(n => String(n.creditnote_id) === String(creditNoteId));
+        if (!note) throw new Error('HTTP 404: Credit note not found');
+        return { ...note };
+    };
+    zohoService.getOrCreateCustomer = async () => ({ contact_id: 'CUST-1' });
+    zohoService.searchCreditNotes = async ({ reference_number, search_text } = {}) => {
+        if (reference_number) return notes.filter(n => n.reference_number === reference_number);
+        if (search_text) return notes.filter(n => `${n.reference_number} ${n.invoice_number}`.includes(search_text));
+        return notes.slice();
+    };
+    // Books does NOT auto-apply a note against an invoice with no balance left,
+    // so the stub mirrors reality: created `open` with its full amount unpaid.
+    zohoService.createCreditNote = async (payload) => {
+        const total = round2((payload.line_items || []).reduce((sum, line) => {
+            const net = round2((parseFloat(line.rate) || 0) * (parseFloat(line.quantity) || 1)
+                - (parseFloat(line.discount) || 0));
+            const tax = (parseFloat(line.cgst_rate) || 0) + (parseFloat(line.sgst_rate) || 0)
+                + (parseFloat(line.igst_rate) || 0);
+            return sum + (payload.is_inclusive_tax ? net : net * (1 + tax / 100));
+        }, 0));
+        const note = {
+            creditnote_id: `CN-${notes.length + 1}`,
+            creditnote_number: `CN/26-27/${String(notes.length + 1).padStart(5, '0')}`,
+            reference_number: payload.reference_number,
+            invoice_number: invoice.invoice_number,
+            invoice_id: invoice.invoice_id,
+            status: 'open',
+            total,
+            balance: total,
+            balance_amount: total
+        };
+        notes.push(note);
+        return note;
+    };
+    zohoService.applyCreditNote = async (creditNoteId, invoiceId, amount) => {
+        calls.apply.push({ creditNoteId, invoiceId, amount });
+        const note = notes.find(n => String(n.creditnote_id) === String(creditNoteId));
+        if (!note) throw new Error('HTTP 400: credit note not found');
+        if (round2(invoice.balance) <= 0.01) {
+            // What production actually answers on a settled invoice.
+            throw new Error('HTTP 400: The invoice is already paid. No amount can be applied.');
+        }
+        const applied = Math.min(round2(amount), round2(invoice.balance), round2(note.balance));
+        invoice.credits_applied = round2(invoice.credits_applied + applied);
+        invoice.balance = round2(invoice.total - invoice.credits_applied);
+        note.balance = round2(note.balance - applied);
+        note.balance_amount = note.balance;
+        if (note.balance <= 0.01) note.status = 'closed';
+        return { code: 0 };
+    };
+    dbAdapter.query = async (sql) => (/zoho_bundle_map/.test(sql) ? [] : []);
+    dbAdapter.run = async (sql) => {
+        calls.writes++;
+        if (/UPDATE zoho_returns/.test(sql)) calls.update.push(sql);
+        return { lastInsertRowid: 1 };
+    };
+    // Books only lets a credit note be refunded against a real account, and a
+    // refund closes the note — the stub keeps both of those consequences honest.
+    zohoService.refundCreditNote = async (creditNoteId, payload) => {
+        calls.refunds.push({ creditNoteId, ...payload });
+        const note = notes.find(n => String(n.creditnote_id) === String(creditNoteId));
+        if (!note) throw new Error('HTTP 404: credit note not found');
+        if (!payload.from_account_id) throw new Error('HTTP 400: from_account_id is required');
+        if (round2(invoice.balance) > 0.01) throw new Error('HTTP 400: the invoice is still payable — apply the credit instead');
+        note.total_refunded_amount = round2((note.total_refunded_amount || 0) + payload.amount);
+        note.balance = round2(note.balance - payload.amount);
+        note.balance_amount = note.balance;
+        if (note.balance <= 0.01) note.status = 'closed';
+        return { code: 0, creditnote_refund: { creditnote_refund_id: 'REF-1' } };
+    };
+    zohoService.listCreditNoteRefunds = async () => [];
+}
+
+function seedNote({ id = 'CN-1', total = 1298 } = {}) {
+    const note = {
+        creditnote_id: id, creditnote_number: `CN/26-27/00001`, reference_number: 'RETP-66628',
+        invoice_id: invoice.invoice_id, status: 'open', total, balance: total, balance_amount: total
+    };
+    notes.push(note);
+    return note;
+}
+
+const shopifyOrder = {
+    order_number: '66628',
+    email: 'buyer@example.com',
+    phone: '+919000000000',
+    customer: { first_name: 'Test', last_name: 'Buyer' },
+    shipping_address: { province: 'West Bengal' },
+    total_price: 2373.10
+};
+
+let failures = 0;
+async function check(name, fn) {
+    try {
+        await fn();
+        console.log(`PASS ${name}`);
+    } catch (error) {
+        failures++;
+        console.error(`FAIL ${name}: ${error.message}`);
+    }
+}
+
+(async () => {
+    const { invoiceIsSettled, creditNoteLedgerOutcome, ensureCreditNoteApplied } = zohoReturnService;
+
+    console.log('\n1️⃣ invoiceIsSettled — which invoices can take a credit at all');
+    await check('paid invoice at zero balance is settled', async () => {
+        assert.equal(invoiceIsSettled({ status: 'paid', balance: 0 }), true);
+        assert.equal(invoiceIsSettled({ status: 'closed', balance: 0 }), true);
+    });
+    await check('overdue invoice with a balance is not settled', async () => {
+        assert.equal(invoiceIsSettled({ status: 'overdue', balance: 1298 }), false);
+        assert.equal(invoiceIsSettled({ status: 'sent', balance: 0.5 }), false);
+    });
+    await check('void invoice is settled', async () => {
+        assert.equal(invoiceIsSettled({ status: 'void', balance: 1298 }), true);
+    });
+    await check('MISSING balance field is not settled (attempt anyway)', async () => {
+        // The list endpoint omites nothing here, but conflating "absent" with
+        // "zero" is the bug that turned settled documents into failed queues.
+        assert.equal(invoiceIsSettled({ status: 'overdue' }), false);
+        assert.equal(invoiceIsSettled({ status: 'overdue', balance: null }), false);
+        assert.equal(invoiceIsSettled({ status: 'overdue', balance: '' }), false);
+    });
+    await check('dust balance under a rupee counts as settled', async () => {
+        assert.equal(invoiceIsSettled({ status: 'paid', balance: 0.01 }), true);
+        assert.equal(invoiceIsSettled({ status: 'open', balance: 1 }), false);
+    });
+
+    console.log('\n2️⃣ ensureCreditNoteApplied — no doomed write, honest answer');
+    await check('settled invoice: apply is never attempted', async () => {
+        reset({ settled: true });
+        const note = seedNote();
+        const settlement = {};
+        const applied = await ensureCreditNoteApplied({
+            creditNote: note, fullInvoice: { ...invoice }, reference: 'RETP-66628', returnType: 'return_portal', settlement
+        });
+        assert.equal(applied, false);
+        assert.equal(settlement.reason, 'invoice_settled');
+        assert.equal(calls.apply.length, 0, `applyCreditNote was called ${calls.apply.length}× on a paid invoice`);
+    });
+    await check('due invoice: applied once for the full amount', async () => {
+        reset({ settled: false });
+        const note = seedNote();
+        const settlement = {};
+        const applied = await ensureCreditNoteApplied({
+            creditNote: note, fullInvoice: { ...invoice }, reference: 'RETP-66628', returnType: 'return_portal', settlement
+        });
+        assert.equal(applied, true);
+        assert.equal(settlement.reason, 'applied');
+        assert.equal(calls.apply.length, 1);
+        assert.equal(calls.apply[0].amount, 1298);
+    });
+    await check('invoice Books already auto-applied: no second write', async () => {
+        reset({ settled: false });
+        invoice.credits_applied = 1298;
+        invoice.balance = 0;
+        invoice.status = 'paid';
+        const settlement = {};
+        const applied = await ensureCreditNoteApplied({
+            creditNote: { creditnote_id: 'CN-1', total: 1298 },
+            fullInvoice: { ...invoice, credits_applied: 0 },
+            reference: 'RETP-66628', returnType: 'return_portal', settlement
+        });
+        assert.equal(applied, true, 'an applied note must read as success, not as stranded');
+        assert.equal(settlement.reason, 'applied');
+        assert.equal(calls.apply.length, 0);
+    });
+    await check('rejected apply reports apply_failed, not a silent success', async () => {
+        reset({ settled: false });
+        zohoService.applyCreditNote = async () => { throw new Error('HTTP 400: something else'); };
+        const settlement = {};
+        const applied = await ensureCreditNoteApplied({
+            creditNote: { creditnote_id: 'CN-1', total: 1298 },
+            fullInvoice: { ...invoice },
+            reference: 'RETP-66628', returnType: 'return_portal', settlement
+        });
+        assert.equal(applied, false);
+        assert.equal(settlement.reason, 'apply_failed');
+    });
+    await check('callers without a settlement object still get a boolean', async () => {
+        reset({ settled: true });
+        const out = await ensureCreditNoteApplied({
+            creditNote: { creditnote_id: 'CN-1', total: 1298 },
+            fullInvoice: { ...invoice }, reference: 'X', returnType: 'exchange'
+        });
+        assert.equal(typeof out, 'boolean');
+    });
+
+    console.log('\n3️⃣ creditNoteLedgerOutcome — what the ledger is allowed to claim');
+    await check('note created but unapplied is NOT synced', async () => {
+        const o = creditNoteLedgerOutcome({
+            success: true, creditNoteId: 'CN-1', creditNoteApplied: false, creditNoteSettlement: 'invoice_settled'
+        });
+        assert.equal(o.status, 'credit_unapplied');
+        assert.match(o.message, /refund/);
+    });
+    await check('apply rejected is also flagged, with its own reason', async () => {
+        const o = creditNoteLedgerOutcome({
+            success: true, creditNoteId: 'CN-1', creditNoteApplied: false, creditNoteSettlement: 'apply_failed'
+        });
+        assert.equal(o.status, 'credit_unapplied');
+        assert.match(o.message, /apply_failed/);
+    });
+    await check('applied note is synced', async () => {
+        const o = creditNoteLedgerOutcome({ success: true, creditNoteId: 'CN-1', creditNoteApplied: true });
+        assert.deepEqual(o, { status: 'synced', message: null });
+    });
+    await check('already-processed / void / fully-credited outcomes stay synced', async () => {
+        // These never ran an apply, so creditNoteApplied is absent — reading it
+        // as falsy would have flagged every duplicate notification as broken.
+        assert.equal(creditNoteLedgerOutcome({ success: true, alreadyProcessed: true, creditNoteId: 'CN-0' }).status, 'synced');
+        assert.equal(creditNoteLedgerOutcome({ success: true, invoiceVoided: true, creditNoteId: null }).status, 'synced');
+        assert.equal(creditNoteLedgerOutcome({ success: true, fullyCredited: true, creditNoteId: null }).status, 'synced');
+        assert.equal(creditNoteLedgerOutcome({ success: true, creditNoteId: null, creditNoteApplied: false }).status, 'synced');
+    });
+    await check('failure is failure', async () => {
+        assert.equal(creditNoteLedgerOutcome({ success: false, error: 'boom' }).status, 'failed');
+        assert.equal(creditNoteLedgerOutcome(null).status, 'failed');
+    });
+
+    console.log('\n4️⃣ end to end through prepareAndCreateCreditNote');
+    await check('paid order: note raised, reported unapplied, zero apply calls', async () => {
+        reset({ settled: true });
+        const result = await zohoReturnService.prepareAndCreateCreditNote({
+            shopifyOrder,
+            orderId: '66628',
+            returnItems: [{ title: 'HENLEY - 001 (GREY) - M', sku: 'HENLEY-001-GREY-M', quantity: 1, price: 1199 }],
+            returnType: 'return',
+            reference: 'RETP-66628'
+        });
+        assert.equal(result.success, true);
+        assert.equal(result.creditNoteApplied, false);
+        assert.equal(result.creditNoteSettlement, 'invoice_settled');
+        assert.equal(calls.apply.length, 0);
+        assert.equal(creditNoteLedgerOutcome(result).status, 'credit_unapplied');
+    });
+    await check('due order: note raised and applied, ledger says synced', async () => {
+        reset({ settled: false });
+        const result = await zohoReturnService.prepareAndCreateCreditNote({
+            shopifyOrder,
+            orderId: '66628',
+            returnItems: [{ title: 'HENLEY - 001 (GREY) - M', sku: 'HENLEY-001-GREY-M', quantity: 1, price: 1199 }],
+            returnType: 'return',
+            reference: 'RETP-66628'
+        });
+        assert.equal(result.creditNoteApplied, true);
+        assert.equal(calls.apply.length, 1);
+        assert.equal(creditNoteLedgerOutcome(result).status, 'synced');
+        assert.equal(invoice.balance, 0);
+    });
+
+    console.log('\n5️⃣ sweep — repairs what can be repaired, reports the rest');
+    function stubCandidates(rows) {
+        dbAdapter.query = async (sql) => {
+            if (/zoho_bundle_map/.test(sql)) return [];
+            if (/FROM zoho_returns/.test(sql)) return rows;
+            return [];
+        };
+    }
+
+    await check('dry run changes nothing and lists what it would apply', async () => {
+        reset({ settled: false });
+        stubCandidates([{
+            id: 1, shopify_order_id: '64133', shopify_return_id: 'portal-return', return_type: 'return_portal',
+            zoho_credit_note_id: 'CN-1', status: 'credit_unapplied', error_message: 'x'
+        }]);
+        notes.push({
+            creditnote_id: 'CN-1', creditnote_number: 'CN/26-27/09826', reference_number: 'RETP-64133',
+            status: 'open', total: 3098, balance: 3098, balance_amount: 3098, invoice_id: 'INV-66628'
+        });
+        invoice.total = 3098;
+        invoice.balance = 3098;
+
+        const stats = await zohoReturnService.sweepUnappliedCreditNotes({ dryRun: true, orderIds: ['64133'] });
+        assert.equal(stats.checked, 1);
+        assert.equal(stats.wouldApply.length, 1);
+        assert.equal(stats.wouldApply[0].amount, 3098);
+        assert.equal(stats.applied, 0);
+        assert.equal(calls.apply.length, 0, 'a dry run must not write to Books');
+        assert.equal(calls.writes, 0, 'a dry run must not touch the ledger');
+    });
+
+    await check('live run applies and marks the row synced', async () => {
+        reset({ settled: false });
+        stubCandidates([{
+            id: 1, shopify_order_id: '64133', shopify_return_id: 'portal-return', return_type: 'return_portal',
+            zoho_credit_note_id: 'CN-1', status: 'credit_unapplied', error_message: 'x'
+        }]);
+        notes.push({
+            creditnote_id: 'CN-1', creditnote_number: 'CN/26-27/09826', reference_number: 'RETP-64133',
+            status: 'open', total: 3098, balance: 3098, balance_amount: 3098, invoice_id: 'INV-66628'
+        });
+        invoice.total = 3098;
+        invoice.balance = 3098;
+
+        const stats = await zohoReturnService.sweepUnappliedCreditNotes({ dryRun: false, orderIds: ['64133'] });
+        assert.equal(stats.applied, 1);
+        assert.equal(calls.apply.length, 1);
+        assert.equal(calls.update.length, 1, 'exactly one ledger update for one applied note');
+        assert.equal(notes[0].status, 'closed');
+        assert.equal(invoice.balance, 0);
+    });
+
+    await check('settled invoice is reported as refund-owed, never retried', async () => {
+        reset({ settled: true });
+        stubCandidates([{
+            id: 2, shopify_order_id: '66628', shopify_return_id: 'portal-return', return_type: 'return_portal',
+            zoho_credit_note_id: 'CN-1', status: 'credit_unapplied', error_message: 'x'
+        }]);
+        notes.push({
+            creditnote_id: 'CN-1', creditnote_number: 'CN/26-27/08542', reference_number: 'RETP-66628',
+            status: 'open', total: 2373.10, balance: 2373.10, balance_amount: 2373.10, invoice_id: 'INV-66628'
+        });
+        invoice.total = 2373.10;
+        invoice.balance = 0;
+
+        const stats = await zohoReturnService.sweepUnappliedCreditNotes({ dryRun: false, orderIds: ['66628'] });
+        assert.equal(stats.refundOwed, 1);
+        assert.equal(stats.applied, 0);
+        assert.equal(calls.apply.length, 0);
+        assert.equal(stats.wouldApply.length, 0);
+    });
+
+    await check('a note already closed upstream syncs the row without writing to Books', async () => {
+        reset({ settled: true });
+        stubCandidates([{
+            id: 3, shopify_order_id: '69592', shopify_return_id: 'portal-return', return_type: 'return_portal',
+            zoho_credit_note_id: 'CN-1', status: 'credit_unapplied', error_message: 'x'
+        }]);
+        notes.push({
+            creditnote_id: 'CN-1', creditnote_number: 'CN/26-27/09260', reference_number: 'RETP-69592',
+            status: 'closed', total: 3892.15, balance: 0, balance_amount: 0, invoice_id: 'INV-66628'
+        });
+        const stats = await zohoReturnService.sweepUnappliedCreditNotes({ dryRun: false, orderIds: ['69592'] });
+        assert.equal(stats.alreadySettled, 1);
+        assert.equal(calls.apply.length, 0);
+        assert.equal(calls.update.length, 1, 'the stale claim should still be corrected');
+    });
+
+    await check('void invoice closes the row instead of retrying forever', async () => {
+        reset({ settled: false });
+        stubCandidates([{
+            id: 4, shopify_order_id: '70001', shopify_return_id: 'portal-return', return_type: 'return_portal',
+            zoho_credit_note_id: 'CN-1', status: 'credit_unapplied', error_message: 'x'
+        }]);
+        notes.push({
+            creditnote_id: 'CN-1', creditnote_number: 'CN/26-27/09999', reference_number: 'RETP-70001',
+            status: 'open', total: 999, balance: 999, balance_amount: 999, invoice_id: 'INV-66628'
+        });
+        invoice.status = 'void';
+        const stats = await zohoReturnService.sweepUnappliedCreditNotes({ dryRun: false, orderIds: ['70001'] });
+        assert.equal(stats.invoiceVoid, 1);
+        assert.equal(calls.apply.length, 0);
+        assert.equal(calls.update.length, 1);
+    });
+
+    await check('a note missing in Books is reported, not guessed at', async () => {
+        reset({ settled: false });
+        stubCandidates([{
+            id: 5, shopify_order_id: '70002', shopify_return_id: 'portal-return', return_type: 'return_portal',
+            zoho_credit_note_id: 'CN-GONE', status: 'credit_unapplied', error_message: 'x'
+        }]);
+        zohoService.getCreditNote = async () => { throw new Error('HTTP 404: not found'); };
+        const stats = await zohoReturnService.sweepUnappliedCreditNotes({ dryRun: false, orderIds: ['70002'] });
+        assert.equal(stats.noNote, 1);
+        assert.equal(calls.apply.length, 0);
+        assert.match(stats.errors[0], /Books has nothing/);
+    });
+
+    await check('two ledger rows on one note apply it once and sync both', async () => {
+        reset({ settled: false });
+        // Exactly what production looks like: a retried return keeps logging its
+        // own row against the same document (ids 8018 and 8024 on CN/26-27/09826).
+        stubCandidates([
+            { id: 8018, shopify_order_id: '64133', shopify_return_id: 'portal-return', return_type: 'return_portal', zoho_credit_note_id: 'CN-9', status: 'synced' },
+            { id: 8024, shopify_order_id: '64133', shopify_return_id: 'portal-return', return_type: 'return_portal', zoho_credit_note_id: 'CN-9', status: 'credit_unapplied' }
+        ]);
+        notes.push({
+            creditnote_id: 'CN-9', creditnote_number: 'CN/26-27/09826', reference_number: 'RETP-64133',
+            status: 'open', total: 3098, balance: 3098, balance_amount: 3098, invoice_id: 'INV-66628'
+        });
+        invoice.total = 3098;
+        invoice.balance = 3098;
+
+        const stats = await zohoReturnService.sweepUnappliedCreditNotes({ dryRun: false, orderIds: ['64133'] });
+        assert.equal(stats.checked, 1, 'one note, one work unit');
+        assert.equal(stats.twinRows, 1);
+        assert.equal(calls.apply.length, 1, `the note was applied ${calls.apply.length}× — a repeat is a phantom error, not a second credit`);
+        assert.equal(stats.applied, 1);
+        // 8018 already claimed synced and was right, so only the row that was
+        // lying gets a write — a verdict is not a reason to touch every twin.
+        assert.equal(calls.update.length, 1, 'only the row whose claim changed is rewritten');
+    });
+
+    await check('a row already carrying the verdict is not rewritten every tick', async () => {
+        reset({ settled: true });
+        stubCandidates([{
+            id: 9, shopify_order_id: '66628', shopify_return_id: 'portal-return', return_type: 'return_portal',
+            zoho_credit_note_id: 'CN-9', status: 'credit_unapplied', error_message: 'already reported'
+        }]);
+        notes.push({
+            creditnote_id: 'CN-9', creditnote_number: 'CN/26-27/08542', reference_number: 'RETP-66628',
+            status: 'open', total: 2373.10, balance: 2373.10, balance_amount: 2373.10, invoice_id: 'INV-66628'
+        });
+        const stats = await zohoReturnService.sweepUnappliedCreditNotes({ dryRun: false, orderIds: ['66628'] });
+        assert.equal(stats.refundOwed, 1);
+        assert.equal(calls.update.length, 0, 'no churn: same status, same row');
+    });
+
+    await check('rate limited stops the sweep for the tick', async () => {
+        reset({ settled: false });
+        stubCandidates([
+            { id: 6, shopify_order_id: '64133', shopify_return_id: 'portal-return', return_type: 'return_portal', zoho_credit_note_id: 'CN-1', status: 'credit_unapplied' },
+            { id: 7, shopify_order_id: '64134', shopify_return_id: 'portal-return', return_type: 'return_portal', zoho_credit_note_id: 'CN-2', status: 'credit_unapplied' }
+        ]);
+        zohoService.getCreditNote = async () => { throw new Error('HTTP 429: Exponential backoff wait time exceeded'); };
+        zohoService.searchCreditNotes = async () => { throw new Error('HTTP 429: Exponential backoff wait time exceeded'); };
+        const stats = await zohoReturnService.sweepUnappliedCreditNotes({ dryRun: false, orderIds: ['64133', '64134'] });
+        assert.equal(stats.checked, 1, 'the sweep must break on the first rate limit, not grind through the list');
+        assert.equal(stats.rateLimited, true);
+    });
+
+    await check('a throttled read is never reported as a missing note', async () => {
+        reset({ settled: false });
+        stubCandidates([{
+            id: 10, shopify_order_id: '70009', shopify_return_id: 'portal-return', return_type: 'return_portal',
+            zoho_credit_note_id: 'CN-1', status: 'credit_unapplied'
+        }]);
+        zohoService.getCreditNote = async () => { throw new Error('429 Too Many Requests'); };
+        zohoService.searchCreditNotes = async () => { throw new Error('429 Too Many Requests'); };
+        const stats = await zohoReturnService.sweepUnappliedCreditNotes({ dryRun: false, orderIds: ['70009'] });
+        assert.equal(stats.noNote, 0, 'throttling must not be misread as "this credit note does not exist"');
+        assert.equal(stats.rateLimited, true);
+    });
+
+    console.log('\n5️⃣ settleCreditNotesByRefund — cash leaves only when told twice');
+    const refundRow = (over = {}) => ({
+        id: 11, shopify_order_id: '66628', shopify_return_id: 'portal-return',
+        return_type: 'return_portal', zoho_credit_note_id: 'CN-11', status: 'credit_unapplied', ...over
+    });
+    const openRefundNote = (over = {}) => notes.push({
+        creditnote_id: 'CN-11', creditnote_number: 'CN/26-27/09001', reference_number: 'RETP-66628',
+        status: 'open', total: 1298, balance: 1298, balance_amount: 1298, invoice_id: 'INV-66628', ...over
+    });
+
+    await check('a write is refused while the feature is off', async () => {
+        reset({ settled: true });
+        delete process.env.ZOHO_CREDIT_REFUND_ENABLED;
+        delete process.env.ZOHO_REFUND_FROM_ACCOUNT_ID;
+        stubCandidates([refundRow()]);
+        openRefundNote();
+        const stats = await zohoReturnService.settleCreditNotesByRefund({ dryRun: false, orderIds: ['66628'] });
+        assert.equal(stats.skipped, 'refunds_disabled');
+        assert.equal(calls.refunds.length, 0);
+    });
+    await check('enabled without a payout account still refuses', async () => {
+        reset({ settled: true });
+        process.env.ZOHO_CREDIT_REFUND_ENABLED = 'true';
+        delete process.env.ZOHO_REFUND_FROM_ACCOUNT_ID;
+        stubCandidates([refundRow()]);
+        openRefundNote();
+        const stats = await zohoReturnService.settleCreditNotesByRefund({ dryRun: false, orderIds: ['66628'] });
+        assert.equal(stats.skipped, 'no_payout_account', 'inventing a bank account would post a false cash movement');
+        assert.equal(calls.refunds.length, 0);
+    });
+    await check('dry run lists the refund and writes nothing', async () => {
+        reset({ settled: true });
+        process.env.ZOHO_CREDIT_REFUND_ENABLED = 'true';
+        process.env.ZOHO_REFUND_FROM_ACCOUNT_ID = 'ACC-BANK-1';
+        stubCandidates([refundRow()]);
+        openRefundNote();
+        const stats = await zohoReturnService.settleCreditNotesByRefund({ dryRun: true, orderIds: ['66628'] });
+        assert.equal(stats.wouldRefund.length, 1);
+        assert.equal(stats.wouldRefund[0].amount, 1298);
+        assert.equal(calls.refunds.length, 0);
+        assert.equal(calls.update.length, 0, 'a plan must not touch the ledger');
+    });
+    await check('an invoice that became payable goes back to the sweep', async () => {
+        reset({ settled: false });
+        process.env.ZOHO_CREDIT_REFUND_ENABLED = 'true';
+        process.env.ZOHO_REFUND_FROM_ACCOUNT_ID = 'ACC-BANK-1';
+        stubCandidates([refundRow()]);
+        openRefundNote();
+        const stats = await zohoReturnService.settleCreditNotesByRefund({ dryRun: false, orderIds: ['66628'] });
+        assert.equal(stats.invoiceStillDue, 1);
+        assert.equal(calls.refunds.length, 0, 'refunding cash while the invoice still owes credit pays twice');
+        assert.equal(calls.update.length, 1, 'the row keeps the status the sweeper picks up');
+    });
+    await check('with both switches the refund posts to the configured account', async () => {
+        reset({ settled: true });
+        process.env.ZOHO_CREDIT_REFUND_ENABLED = 'true';
+        process.env.ZOHO_REFUND_FROM_ACCOUNT_ID = 'ACC-BANK-1';
+        stubCandidates([refundRow()]);
+        openRefundNote();
+        const stats = await zohoReturnService.settleCreditNotesByRefund({ dryRun: false, orderIds: ['66628'] });
+        assert.equal(stats.refunded, 1);
+        assert.equal(calls.refunds.length, 1);
+        assert.equal(calls.refunds[0].from_account_id, 'ACC-BANK-1');
+        assert.equal(calls.refunds[0].amount, 1298);
+        assert.equal(notes[0].status, 'closed', 'the note must not stay open after being paid out');
+        assert.equal(calls.update.length, 1);
+    });
+    await check('partly spent credit refunds only the remainder', async () => {
+        reset({ settled: true });
+        process.env.ZOHO_CREDIT_REFUND_ENABLED = 'true';
+        process.env.ZOHO_REFUND_FROM_ACCOUNT_ID = 'ACC-BANK-1';
+        stubCandidates([refundRow()]);
+        openRefundNote({ balance: 300, balance_amount: 300 });
+        const stats = await zohoReturnService.settleCreditNotesByRefund({ dryRun: false, orderIds: ['66628'] });
+        assert.equal(calls.refunds[0].amount, 300, 'paying the face value would over-refund a partly used note');
+        assert.equal(stats.refunded, 1);
+    });
+
+    delete process.env.ZOHO_CREDIT_REFUND_ENABLED;
+    delete process.env.ZOHO_REFUND_FROM_ACCOUNT_ID;
+
+    console.log(failures ? `\n${failures} FAILURE(S)` : '\nAll credit-note settlement checks passed.');
+    process.exit(failures ? 1 : 0);
+})().catch(err => { console.error('FATAL', err); process.exit(1); });
