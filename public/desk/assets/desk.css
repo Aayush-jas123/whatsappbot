@@ -3256,3 +3256,65 @@ input, textarea { caret-color: var(--desk-ink); }
     scroll-behavior: auto !important;
   }
 }
+
+/* ---------- 14. Settings docks under the topbar; tabs are a left rail ----------
+   One tall panel instead of a centred 860px modal, so the tab list stops
+   wrapping into two rows and the pane gets room for whole tables. The offset
+   is measured in JS (positionDock) because the topbar wraps at narrow widths.
+   Geometry only: the panel keeps the live white surface and the live grey head,
+   and .desk-set-pane still carries .desk-modal-body's padding and scroll. */
+.desk-overlay-dock { align-items: flex-start; justify-content: stretch; padding: var(--desk-dock-top, 108px) 14px 14px; }
+.desk-modal-dock {
+  max-width: none;
+  width: 100%;
+  height: calc(100vh - var(--desk-dock-top, 108px) - 14px);
+  max-height: none;
+  border-radius: var(--radius);
+}
+.desk-set-layout { flex: 1; min-height: 0; display: flex; }
+.desk-modal-dock .desk-set-nav {
+  flex: 0 0 208px;
+  flex-direction: column;
+  flex-wrap: nowrap;
+  align-items: stretch;
+  gap: 4px;
+  margin-bottom: 0;
+  padding: 12px;
+  border-right: 1px solid var(--desk-border);
+  background: var(--desk-card-sub);
+  overflow-y: auto;
+}
+.desk-modal-dock .desk-set-nav .desk-mode {
+  width: 100%;
+  text-align: left;
+  border-radius: var(--radius-sm);
+  padding: 8px 11px;
+}
+/* Rail, not a row: the active marker moves from an underline to a left bar.
+   Section 8 paints left/right/bottom on this pseudo-element, so every axis is
+   restated here - leaving one out would keep the old underline at that edge. */
+.desk-modal-dock .desk-set-nav .desk-mode.active::after {
+  left: -1px;
+  right: auto;
+  top: 6px;
+  bottom: 6px;
+  width: 2px;
+  height: auto;
+}
+.desk-modal-dock .desk-set-pane { flex: 1; min-width: 0; }
+/* Capped tracks so a full-width pane shows several fields per row instead of
+   two 900px boxes. Tables and lists still use the whole pane. */
+.desk-modal-dock .desk-form-grid {
+  grid-template-columns: repeat(auto-fit, minmax(240px, 380px));
+}
+@media (max-width: 760px) {
+  .desk-set-layout { flex-direction: column; }
+  .desk-modal-dock .desk-set-nav {
+    flex: 0 0 auto;
+    flex-direction: row;
+    flex-wrap: wrap;
+    border-right: none;
+    border-bottom: 1px solid var(--desk-border);
+  }
+  .desk-modal-dock .desk-set-nav .desk-mode { width: auto; }
+}
