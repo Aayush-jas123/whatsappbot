@@ -9,6 +9,7 @@
 
 require('dotenv').config();
 const zohoService = require('./src/services/zohoService');
+const zohoCancelService = require('./src/services/zohoCancelService');
 const { dbAdapter, pool } = require('./src/database/db');
 
 const DRY_RUN = process.argv.includes('--dry-run');
@@ -23,8 +24,20 @@ async function main() {
         WHERE shopify_cancelled_at IS NOT NULL
     `);
 
-    const cancelledSet = new Set(cancelledOrders.map(r => r.order_id.replace(/^#/, '')));
-    console.log(`📋 Found ${cancelledSet.size} cancelled orders in DB\n`);
+    let cancelledSet = new Set(cancelledOrders.map(r => r.order_id.replace(/^#/, '')));
+    console.log(`📋 Found ${cancelledSet.size} cancelled orders in DB`);
+
+    // A void cannot be undone, so the DB flag is not authority: Shopify's own
+    // cancelled list gates every candidate. The flag was wrong for thousands of
+    // live orders once (status=canceled is ignored by the REST orders index).
+    if (cancelledSet.size) {
+        const cancelledInShopify = await zohoCancelService.fetchCancelledOrderNumbers({ created_at_min: '2020-01-01T00:00:00Z' });
+        const before = cancelledSet.size;
+        cancelledSet = new Set([...cancelledSet].filter(id => cancelledInShopify.has(id)));
+        console.log(`🔐 Shopify confirms ${cancelledSet.size} of ${before}; ${before - cancelledSet.size} live order(s) excluded\n`);
+    } else {
+        console.log();
+    }
 
     if (cancelledSet.size === 0) {
         console.log('✅ No cancelled orders. Nothing to do.');

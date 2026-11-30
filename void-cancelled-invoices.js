@@ -13,6 +13,7 @@
 
 require('dotenv').config();
 const zohoService = require('./src/services/zohoService');
+const zohoCancelService = require('./src/services/zohoCancelService');
 const { dbAdapter, pool } = require('./src/database/db');
 
 const DRY_RUN = process.argv.includes('--dry-run');
@@ -36,6 +37,15 @@ async function main() {
         return;
     }
 
+    // The hub flag is NOT authority for an irreversible void. It was wrong for
+    // thousands of orders once (the sweep's discovery pass queried Shopify with
+    // status=canceled, which the REST index ignores), so Shopify is asked for the
+    // complete cancelled set and only those orders are touched.
+    const cancelledInShopify = await zohoCancelService.fetchCancelledOrderNumbers({ created_at_min: '2020-01-01T00:00:00Z' });
+    const verified = cancelledOrders.filter(o => cancelledInShopify.has(String(o.order_id).replace(/^#/, '')));
+    console.log(`🔐 Shopify confirms ${verified.length} of ${cancelledOrders.length} flagged orders are cancelled`
+        + ` — ${cancelledOrders.length - verified.length} live order(s) left untouched\n`);
+
     let voidedCount = 0;
     let alreadyVoidedCount = 0;
     let notFoundCount = 0;
@@ -43,16 +53,19 @@ async function main() {
     let skippedPaidCount = 0;
     const skippedPaidOrders = [];
 
-    for (const order of cancelledOrders) {
+    for (const order of verified) {
         const orderId = order.order_id.replace(/^#/, '');
         process.stdout.write(`  Processing order #${orderId}... `);
 
         try {
             // Step 2: Search for invoices in Zoho by reference_number
-            const invoices = await zohoService.searchInvoice({ reference_number: orderId });
+            const results = await zohoService.searchInvoice({ reference_number: orderId });
+            // Zoho's reference filter matches loosely; a void cannot be undone,
+            // so only documents carrying exactly this order number are touched.
+            const invoices = results.filter(i => String(i.reference_number || '').trim() === orderId);
 
             if (invoices.length === 0) {
-                console.log('no invoice in Zoho');
+                console.log(results.length ? 'no exact-reference match (loose hits ignored)' : 'no invoice in Zoho');
                 notFoundCount++;
                 continue;
             }

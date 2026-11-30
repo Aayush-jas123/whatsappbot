@@ -11,9 +11,10 @@
  *   • sweepCancelledInvoices()       — a cron that finds cancelled orders whose
  *                                      invoice is still live and voids them
  * The sweep is deliberately a *backlog sweeper*, not a "recent changes" watcher:
- * it walks the oldest unhandled cancellations first and stops when the daily
- * Zoho call budget is spent, so the ~2.3k historical invoices drain by
- * themselves over roughly a week without a separate bulk run.
+ * each tick takes half its candidates from the newest end of the queue and half
+ * from the oldest, so a fresh cancellation is reversed within a tick or two
+ * while the ~2.3k historical invoices keep draining, and it stops when the daily
+ * Zoho call budget is spent.
  *
  * Safety rules — the authority is Shopify, never a local flag:
  *   • Nothing is voided on a DB flag alone — Shopify is asked first and must
@@ -49,6 +50,11 @@ const { dbAdapter } = require('../database/db');
 // traffic while draining a ~2,300 order backlog in about six days.
 const SWEEP_LIMIT = parseInt(process.env.ZOHO_CANCEL_SWEEP_LIMIT || '40', 10);
 const SWEEP_DAILY_BUDGET = parseInt(process.env.ZOHO_CANCEL_SWEEP_DAILY_BUDGET || '400', 10);
+// Share of each tick reserved for the NEWEST cancellations. Order numbers are
+// monotonic, so a strictly oldest-first queue leaves an order cancelled five
+// minutes ago waiting behind the entire backlog (~2.6k orders ≈ a week). The
+// rest of the tick still drains oldest-first so history keeps shrinking.
+const FRESH_SHARE = Math.min(0.9, Math.max(0, parseFloat(process.env.ZOHO_CANCEL_SWEEP_FRESH_SHARE || '0.5')));
 const DISCOVERY_HOURS = parseInt(process.env.ZOHO_CANCEL_DISCOVERY_HOURS || '26', 10);
 const SWEEP_ENABLED = process.env.ZOHO_CANCEL_SWEEP_ENABLED !== 'false';
 // Kill-switches for the two destructive branches, so accounting can stop
@@ -385,19 +391,40 @@ async function clearHubCancelFlag(orderNumber) {
     }
 }
 
-/** Orders the hub knows are cancelled but whose sync log is not marked cancelled. */
-async function findCancelCandidates(limit) {
-    return dbAdapter.query(
-        `SELECT DISTINCT REGEXP_REPLACE(s.order_id, '^#', '') AS order_id
-         FROM store_shoppers s
+/**
+ * Orders the hub knows are cancelled but whose sync log is not marked cancelled.
+ *
+ * Picked from both ends of the queue: `fresh` takes the highest order numbers
+ * (the cancellations someone is looking at right now) and the remainder comes
+ * from the lowest, so neither tier can starve the other. One query per end is
+ * cheaper than ordering on a computed recency column and cannot disagree with
+ * itself about which rows were already taken.
+ */
+async function findCancelCandidates(limit, { freshShare = FRESH_SHARE } = {}) {
+    const freshWant = Math.min(limit, Math.max(0, Math.round(limit * freshShare)));
+    const backlogWant = Math.max(0, limit - freshWant);
+
+    const where = `FROM store_shoppers s
          JOIN zoho_sync_log z ON z.shopify_order_id = REGEXP_REPLACE(s.order_id, '^#', '')
          WHERE s.shopify_cancelled_at IS NOT NULL
            AND z.status IN ('synced', 'pending', 'retry')
-           AND REGEXP_REPLACE(s.order_id, '^#', '') ~ '^[0-9]+$'
-         ORDER BY order_id
-         LIMIT ?`,
-        [limit]
-    );
+           AND REGEXP_REPLACE(s.order_id, '^#', '') ~ '^[0-9]+$'`;
+    // A zero row is expressed as a skipped query, not a LIMIT 0: an empty tier
+    // must never fall through to whatever the driver does with a zero limit.
+    const pick = (dir, want) => want > 0
+        ? dbAdapter.query(
+            `SELECT DISTINCT REGEXP_REPLACE(s.order_id, '^#', '') AS order_id ${where}
+             ORDER BY order_id ${dir} LIMIT ?`, [want])
+        : [];
+
+    const fresh = await pick('DESC', freshWant);
+    if (!backlogWant) return fresh;
+
+    // The backlog read asks for the overlap too and then drops it, so a queue
+    // shorter than the tick still gets drained instead of wasting the share.
+    const taken = new Set(fresh.map(c => c.order_id));
+    const backlog = await pick('ASC', backlogWant + taken.size);
+    return [...fresh, ...backlog.filter(c => !taken.has(c.order_id)).slice(0, backlogWant)];
 }
 
 /**
@@ -437,6 +464,13 @@ async function handledToday() {
  *
  * Returns the cancelled order numbers as well: flagging hub rows is only half
  * the job, since an order with no hub row would otherwise never be reversed.
+ *
+ * SPELLING MATTERS, AND IT IS NOT LOUD: the REST orders index takes status
+ * open|closed|cancelled|any. 'canceled' (the GraphQL spelling) is accepted with
+ * 200 and behaves exactly like 'any' — verified against the live shop, where it
+ * returned 50/50 live orders and none carried cancelled_at. So every returned
+ * row is also checked for cancelled_at here; a provider filter that stops
+ * filtering must never be able to flag a live order as cancelled.
  */
 async function discoverShopifyCancellations({ hours = DISCOVERY_HOURS } = {}) {
     const shop = process.env.SHOPIFY_SHOP_URL || process.env.SHOPIFY_STORE;
@@ -446,10 +480,11 @@ async function discoverShopifyCancellations({ hours = DISCOVERY_HOURS } = {}) {
     const base = String(shop).replace('.myshopify.com', '').replace(/^https?:\/\//, '');
     const updatedMin = new Date(Date.now() - hours * 3600 * 1000).toISOString();
     const names = [];
+    let dropped = 0;
 
     try {
         const params = new URLSearchParams({
-            status: 'canceled', limit: '250', updated_at_min: updatedMin, order: 'updated_at asc'
+            status: 'cancelled', limit: '250', updated_at_min: updatedMin, order: 'updated_at asc'
         });
         // The page_info cursor Shopify hands back already carries every
         // parameter, so it must be requested verbatim — re-appending the query
@@ -460,7 +495,10 @@ async function discoverShopifyCancellations({ hours = DISCOVERY_HOURS } = {}) {
                 headers: { 'X-Shopify-Access-Token': token }, timeout: 20000
             });
             for (const o of (res.data?.orders || [])) {
-                if (o.order_number) names.push(String(o.order_number));
+                // Shopify's filter is not trusted on its own (see header): a row
+                // without cancelled_at is a live order and must not be flagged.
+                if (o.order_number && o.cancelled_at) names.push(String(o.order_number));
+                else if (o.order_number) dropped++;
             }
             const link = res.headers?.link || '';
             const next = link.split(',').find(l => /rel="next"/.test(l))?.match(/<([^>]+)>/)?.[1];
@@ -472,10 +510,16 @@ async function discoverShopifyCancellations({ hours = DISCOVERY_HOURS } = {}) {
         // way to see a cancellation that has no store_shoppers row — and every
         // candidate is re-verified against Shopify before anything is voided.
         console.warn(`⚠️ Zoho cancel discovery: Shopify cancelled-order fetch failed after ${names.length} order(s): ${err.message}`);
-        return { flagged: 0, seen: new Set(names).size, names: [...new Set(names)], error: err.message };
+        return { flagged: 0, seen: new Set(names).size, names: [...new Set(names)], dropped, error: err.message };
     }
 
-    if (!names.length) return { flagged: 0, seen: 0, names: [] };
+    if (dropped) {
+        // Almost always means the status filter stopped filtering. Silently
+        // skipping them is right; not reporting it is what let the old
+        // 'canceled' typo flag thousands of live orders for a month.
+        console.warn(`⚠️ Zoho cancel discovery: Shopify returned ${dropped} order(s) without cancelled_at under status=cancelled — not flagged`);
+    }
+    if (!names.length) return { flagged: 0, seen: 0, names: [], dropped };
     const uniqueNames = [...new Set(names)];
     try {
         const { changes } = await dbAdapter.run(
@@ -483,11 +527,56 @@ async function discoverShopifyCancellations({ hours = DISCOVERY_HOURS } = {}) {
              WHERE order_id IN (${uniqueNames.map(() => '?').join(',')}) AND shopify_cancelled_at IS NULL`,
             uniqueNames
         );
-        return { flagged: changes || 0, seen: uniqueNames.length, names: uniqueNames };
+        return { flagged: changes || 0, seen: uniqueNames.length, names: uniqueNames, dropped };
     } catch (err) {
         console.warn(`⚠️ Zoho cancel discovery: could not flag cancelled hub rows: ${err.message}`);
-        return { flagged: 0, seen: uniqueNames.length, names: uniqueNames, error: err.message };
+        return { flagged: 0, seen: uniqueNames.length, names: uniqueNames, dropped, error: err.message };
     }
+}
+
+/**
+ * The COMPLETE set of order numbers Shopify reports as cancelled, in one paged
+ * list scan (a few dozen calls for the whole ledger, versus one verification
+ * read per flagged order).
+ *
+ * Two things make this the safe authority instead of the hub flag:
+ *   • every row must carry cancelled_at, so a filter that stops filtering can
+ *     never add a live order to the set;
+ *   • the REST orders index silently defaults to the last 60 days, so
+ *     created_at_min is passed explicitly — without it an old cancellation reads
+ *     as "never cancelled" and anything built on the set deletes real history.
+ *
+ * Throws rather than returning a partial set. Callers clear flags and void
+ * invoices from this list, so an incomplete answer must not be usable.
+ */
+async function fetchCancelledOrderNumbers({ created_at_min = '2020-01-01T00:00:00Z', maxPages = 80 } = {}) {
+    const shop = process.env.SHOPIFY_SHOP_URL || process.env.SHOPIFY_STORE;
+    const token = process.env.SHOPIFY_ACCESS_TOKEN;
+    if (!shop || !token) throw new Error('Shopify credentials not configured');
+
+    const base = String(shop).replace('.myshopify.com', '').replace(/^https?:\/\//, '');
+    const params = new URLSearchParams({
+        status: 'cancelled', limit: '250', created_at_min, fields: 'order_number,cancelled_at'
+    });
+    let url = `https://${base}.myshopify.com/admin/api/2024-01/orders.json?${params}`;
+    const numbers = new Set();
+    let pages = 0;
+
+    while (url && pages < maxPages) {
+        const res = await axios.get(url, {
+            headers: { 'X-Shopify-Access-Token': token }, timeout: 20000
+        });
+        pages++;
+        for (const o of (res.data?.orders || [])) {
+            if (o.order_number && o.cancelled_at) numbers.add(String(o.order_number));
+        }
+        const link = res.headers?.link || '';
+        // Verbatim cursor: page_info already carries the whole query string
+        url = link.split(',').find(l => /rel="next"/.test(l))?.match(/<([^>]+)>/)?.[1] || null;
+    }
+
+    if (url) throw new Error(`cancelled-order scan hit the ${maxPages}-page ceiling with a next page pending`);
+    return numbers;
 }
 
 /**
@@ -520,10 +609,13 @@ async function sweepCancelledInvoices({ limit = SWEEP_LIMIT, dryRun = false } = 
     // website order gets its Zoho invoice from the create webhook and can be
     // cancelled in the Shopify admin without ever touching the hub, so those
     // numbers come straight from discovery — otherwise their invoices would
-    // stay live forever with nothing reporting the miss.
+    // stay live forever with nothing reporting the miss. Newest first, same
+    // reason the hub pick takes a fresh tier: a cancellation nobody has seen
+    // yet is the one worth reversing first.
     const alreadyReversed = await findMarkedCancelled();
     const fromShopify = (discovery.names || [])
         .filter(n => /^[0-9]+$/.test(n) && !queued.has(n) && !alreadyReversed.has(n))
+        .sort((a, b) => Number(b) - Number(a))
         .slice(0, Math.max(0, want - hubCandidates.length))
         .map(order_id => ({ order_id }));
 
@@ -532,7 +624,8 @@ async function sweepCancelledInvoices({ limit = SWEEP_LIMIT, dryRun = false } = 
         checked: 0, voided: 0, kept: 0, skippedPaid: 0, skippedCredited: 0,
         paymentsRemoved: 0, notCancelledInShopify: 0,
         noInvoice: 0, alreadyVoid: 0, errors: 0, rateLimited: false,
-        fromHub: hubCandidates.length, fromShopify: fromShopify.length, dryRun
+        fromHub: hubCandidates.length, fromShopify: fromShopify.length,
+        discoveryDropped: discovery.dropped || 0, dryRun
     };
 
     for (const { order_id: orderId } of candidates) {
@@ -596,7 +689,8 @@ async function sweepCancelledInvoices({ limit = SWEEP_LIMIT, dryRun = false } = 
         + `${stats.skippedPaid} paid (manual review), ${stats.skippedCredited} already credited (manual review), `
         + `${stats.noInvoice} without invoice, ${stats.alreadyVoid} already void, `
         + `${stats.notCancelledInShopify} not cancelled in Shopify, ${stats.errors} errors`
-        + (discovery.seen ? ` | discovery: ${discovery.flagged} newly flagged of ${discovery.seen} recently cancelled` : ''));
+        + (discovery.seen ? ` | discovery: ${discovery.flagged} newly flagged of ${discovery.seen} recently cancelled`
+            + (stats.discoveryDropped ? ` (${stats.discoveryDropped} rejected: no cancelled_at)` : '') : ''));
 
     return stats;
 }
@@ -605,8 +699,10 @@ module.exports = {
     processCancellation,
     voidInvoiceForCancelledOrder,
     sweepCancelledInvoices,
+    findCancelCandidates,
     clearHubCancelFlag,
     discoverShopifyCancellations,
+    fetchCancelledOrderNumbers,
     findMarkedCancelled,
     fetchShopifyOrderByNumber,
     markSyncLogCancelled,
@@ -617,5 +713,6 @@ module.exports = {
     VOID_PAID,
     VOID_DISPATCHED,
     SWEEP_LIMIT,
-    SWEEP_DAILY_BUDGET
+    SWEEP_DAILY_BUDGET,
+    FRESH_SHARE
 };

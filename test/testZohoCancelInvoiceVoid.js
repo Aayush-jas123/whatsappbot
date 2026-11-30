@@ -260,6 +260,10 @@ const base = 'https://stub.myshopify.com/admin/api/2024-01/';
     let clearedFlags = [];
     // Stubs the whole outside world the sweep touches: hub rows, the Shopify
     // cancelled-order poll, the per-order verification read, and Zoho.
+    //
+    // The hub stub honours the ORDER BY direction and LIMIT because the sweep
+    // now picks candidates from both ends of the queue; a stub that answered the
+    // same rows either way would let a broken tier pass unnoticed.
     function stubSweep({ hub = [], discovered = [], marked = [], shopify = () => null }) {
         zoho.searchInvoice = async (filters = {}) => {
             calls.push(`search:${filters.reference_number}`);
@@ -270,19 +274,39 @@ const base = 'https://stub.myshopify.com/admin/api/2024-01/';
             if (/SET shopify_cancelled_at = NULL/.test(sql)) clearedFlags.push(params[0]);
             return { changes: 1 };
         };
-        dbAdapter.query = async (sql) => {
+        dbAdapter.query = async (sql, params = []) => {
             if (/COUNT\(\*\)::int AS n FROM zoho_sync_log/.test(sql)) return [{ n: 0 }];
-            if (/FROM store_shoppers s/.test(sql)) return hub.map(order_id => ({ order_id }));
+            if (/FROM store_shoppers s/.test(sql)) {
+                const desc = /ORDER BY order_id DESC/.test(sql);
+                const want = Number(params[params.length - 1]);
+                const limit = Number.isFinite(want) ? want : hub.length;
+                return [...hub]
+                    .sort((a, b) => desc ? Number(b) - Number(a) : Number(a) - Number(b))
+                    .slice(0, limit)
+                    .map(order_id => ({ order_id }));
+            }
             if (/make_interval/.test(sql)) return marked.map(shopify_order_id => ({ shopify_order_id }));
             return [];
         };
         axios.get = async (url, cfg = {}) => {
-            if (/status=canceled/.test(url)) {
-                return { headers: {}, data: { orders: discovered.map(n => ({ order_number: Number(n) })) } };
+            // The verification read passes its filters in axios `params`; the
+            // discovery pass builds a query string. Route on that first, or the
+            // discovery stub swallows every per-order lookup.
+            if (cfg.params && cfg.params.name) {
+                const wanted = String(cfg.params.name).replace(/^#/, '');
+                const order = shopify(wanted);
+                return { data: { orders: order ? [order] : [] } };
             }
-            const wanted = String((cfg.params || {}).name || '').replace(/^#/, '');
-            const order = shopify(wanted);
-            return { data: { orders: order ? [order] : [] } };
+            // Models the real REST contract: the two-"l" filter returns cancelled
+            // orders (each with cancelled_at); anything else behaves like
+            // status=any and returns live orders, which is exactly the trap the
+            // discovery pass must survive.
+            if (/status=cancelled/.test(url)) {
+                return { headers: {}, data: { orders: discovered.map(n => ({
+                    order_number: Number(n), cancelled_at: '2026-11-20T00:00:00Z'
+                })) } };
+            }
+            return { headers: {}, data: { orders: discovered.map(n => ({ order_number: Number(n) })) } };
         };
     }
 
@@ -342,26 +366,57 @@ const base = 'https://stub.myshopify.com/admin/api/2024-01/';
     //     the only feed that sees cancellations with no hub row.
     reset();
     const urls = [];
-    const cursor = 'https://stub.myshopify.com/admin/api/2024-01/orders.json?status=canceled&page_info=abc123';
+    const cursor = 'https://stub.myshopify.com/admin/api/2024-01/orders.json?status=cancelled&page_info=abc123';
     const pages = [
-        { headers: { link: `<${cursor}>; rel="next"` }, data: { orders: [{ order_number: 43030 }] } },
-        { headers: {}, data: { orders: [{ order_number: 43031 }, { order_number: 43030 }] } },
+        { headers: { link: `<${cursor}>; rel="next"` }, data: { orders: [{ order_number: 43030, cancelled_at: '2026-11-20T00:00:00Z' }] } },
+        { headers: {}, data: { orders: [
+            { order_number: 43031, cancelled_at: '2026-11-20T00:00:00Z' },
+            { order_number: 43030, cancelled_at: '2026-11-20T00:00:00Z' }
+        ] } },
     ];
     axios.get = async url => {
         urls.push(url);
         return pages[urls.length - 1];
     };
     let d = await svc.discoverShopifyCancellations({ hours: 26 });
-    check('discovery: first page built from the query', /status=canceled/.test(urls[0]) && /updated_at_min=/.test(urls[0]));
+    check('discovery: first page built from the query', /status=cancelled/.test(urls[0]) && /updated_at_min=/.test(urls[0]));
     check('discovery: cursor page requested verbatim, query not re-appended',
         urls[1] === cursor && !/updated_at_min/.test(urls[1]));
     check('discovery: pages deduped and reported', d.names.join() === '43030,43031' && d.seen === 2);
 
+    // 16b. THE SPELLING TRAP. Shopify's REST orders index accepts 'canceled'
+    //      (the GraphQL spelling) with a 200 and filters nothing — it answers
+    //      like status=any, i.e. every recently updated order of the shop. This
+    //      is exactly what silently flagged thousands of LIVE orders as cancelled
+    //      and starved the real ones. Discovery must reject any row that does
+    //      not carry cancelled_at, however it was queried.
+    reset();
+    let flaggedAnywhere = false;
+    axios.get = async () => ({ headers: {}, data: { orders: [
+        { order_number: 43040 }, { order_number: 43041 }, { order_number: 43042 }
+    ] } });
+    dbAdapter.run = async (sql) => {
+        if (/SET shopify_cancelled_at = NOW/.test(sql)) flaggedAnywhere = true;
+        return { changes: 0 };
+    };
+    d = await svc.discoverShopifyCancellations({ hours: 26 });
+    check('discovery: unfiltered rows are never flagged as cancellations',
+        !flaggedAnywhere && d.names.length === 0 && d.dropped === 3);
+
+    // 16c. ...and the code must still ask with the two-"l" REST value
     reset();
     urls.length = 0;
+    axios.get = async url => { urls.push(url); return { headers: {}, data: { orders: [] } }; };
+    await svc.discoverShopifyCancellations({ hours: 26 });
+    check('discovery: queries the REST status value, not the GraphQL one',
+        /status=cancelled(&|$)/.test(urls[0]) && !/status=canceled&/.test(urls[0]));
+
+    reset();
+    urls.length = 0;
+    dbAdapter.run = async () => ({ changes: 1 });
     axios.get = async url => {
         urls.push(url);
-        if (urls.length === 1) return { headers: { link: `<${cursor}>; rel="next"` }, data: { orders: [{ order_number: 43032 }] } };
+        if (urls.length === 1) return { headers: { link: `<${cursor}>; rel="next"` }, data: { orders: [{ order_number: 43032, cancelled_at: '2026-11-20T00:00:00Z' }] } };
         throw new Error('Shopify API error (400): page_info cannot be used with other parameters');
     };
     d = await svc.discoverShopifyCancellations({ hours: 26 });
@@ -375,12 +430,31 @@ const base = 'https://stub.myshopify.com/admin/api/2024-01/';
     stubSweep({ hub: [], marked: [] });
     axios.get = async url => {
         if (/page_info=broken/.test(url)) throw new Error('Shopify API error (400): bad cursor');
-        if (/status=canceled/.test(url)) return { headers: { link: `<${base}orders.json?page_info=broken>; rel="next"` }, data: { orders: [{ order_number: 43033 }] } };
+        if (/status=cancelled/.test(url)) return { headers: { link: `<${base}orders.json?page_info=broken>; rel="next"` }, data: { orders: [{ order_number: 43033, cancelled_at: '2026-11-20T00:00:00Z' }] } };
         return { data: { orders: [{ order_number: 43033, cancelled_at: '2026-11-20T00:00:00Z', fulfillments: [] }] } };
     };
     const sweep3 = await svc.sweepCancelledInvoices({ limit: 10 });
     check('sweep: partial discovery still reverses the order it found',
         calls.includes('void:INV18') && sweep3.voided === 1 && sweep3.fromShopify === 1);
+
+    // 18. Queue fairness: order numbers are monotonic, so an oldest-first tick
+    //     makes a cancellation from five minutes ago wait behind the whole
+    //     backlog. Each tick must take a fresh tier as well as backlog.
+    reset();
+    const many = Array.from({ length: 100 }, (_, i) => String(43100 + i));
+    stubSweep({ hub: many, marked: [] });
+    const picked = await svc.findCancelCandidates(10);
+    const ids = picked.map(c => c.order_id);
+    check('candidates: no duplicates across the two ends', new Set(ids).size === ids.length);
+    check('candidates: takes the newest cancellations', ids.includes('43199') && ids.includes('43198'));
+    check('candidates: still drains the oldest backlog', ids.includes('43100') && ids.includes('43101'));
+    check('candidates: honours the tick limit', ids.length === 10);
+    const allFresh = await svc.findCancelCandidates(10, { freshShare: 1 });
+    check('candidates: fresh share is a knob, not a constant',
+        allFresh.length === 10 && allFresh.every(c => Number(c.order_id) >= 43190));
+    const backlogOnly = await svc.findCancelCandidates(10, { freshShare: 0 });
+    check('candidates: share 0 restores oldest-first only',
+        backlogOnly.length === 10 && backlogOnly.every(c => Number(c.order_id) <= 43109));
 
     console.log(failures ? `\n❌ ${failures} check(s) failed` : '\n🎉 all checks passed');
     process.exit(failures ? 1 : 0);
