@@ -296,6 +296,25 @@ async function check(name, fn) {
         assert.equal(creditNoteLedgerOutcome({ success: true, fullyCredited: true, creditNoteId: null }).status, 'synced');
         assert.equal(creditNoteLedgerOutcome({ success: true, creditNoteId: null, creditNoteApplied: false }).status, 'synced');
     });
+    await check('a synced row that raised no document names the reason', async () => {
+        // 31 ledger rows were `synced` with no credit note and no message, so a
+        // reader could not tell "nothing was owed" from "we booked nothing".
+        const voided = creditNoteLedgerOutcome({
+            success: true, creditNoteId: null, invoiceVoided: true, invoiceNumber: 'OFF/26-27/66628'
+        });
+        assert.equal(voided.status, 'synced');
+        assert.match(voided.message, /invoice OFF\/26-27\/66628 is void/);
+
+        const credited = creditNoteLedgerOutcome({
+            success: true, creditNoteId: null, fullyCredited: true,
+            creditNoteSkipped: 'invoice OFF/26-27/66628 is already fully credited (₹1199.00 of ₹1199.00)'
+        });
+        assert.equal(credited.status, 'synced');
+        assert.match(credited.message, /already fully credited/);
+
+        // A note that was created and applied still carries no message.
+        assert.equal(creditNoteLedgerOutcome({ success: true, creditNoteId: 'CN-1', creditNoteApplied: true }).message, null);
+    });
     await check('failure is failure', async () => {
         assert.equal(creditNoteLedgerOutcome({ success: false, error: 'boom' }).status, 'failed');
         assert.equal(creditNoteLedgerOutcome(null).status, 'failed');

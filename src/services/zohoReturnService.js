@@ -202,14 +202,22 @@ function capCreditNoteToBalance(payload, fullInvoice, reference, returnType) {
 
             if (remaining <= 0.02) {
                 console.log(`ℹ️ Zoho ${returnType}: invoice ${fullInvoice.invoice_id} already fully credited (₹${alreadyCredited.toFixed(2)} of ₹${invoiceTotal.toFixed(2)}) — skipping ${reference}`);
-                return { fullyCredited: true, estTotal };
+                return {
+                    fullyCredited: true,
+                    estTotal,
+                    reason: `invoice ${fullInvoice.invoice_number || fullInvoice.invoice_id} is already fully credited (₹${alreadyCredited.toFixed(2)} of ₹${invoiceTotal.toFixed(2)})`
+                };
             }
             // A note for less than ₹1 is accounting dust: it costs a document,
             // needs applying, and is what the "RTO-ROUND" notes were. Leave the
             // paise on the invoice instead of issuing another credit note.
             if (remaining <= 1) {
                 console.log(`ℹ️ Zoho ${returnType}: only ₹${remaining.toFixed(2)} creditable on invoice ${fullInvoice.invoice_number || fullInvoice.invoice_id} — skipping ${reference} (rounding dust, no document issued)`);
-                return { fullyCredited: true, estTotal };
+                return {
+                    fullyCredited: true,
+                    estTotal,
+                    reason: `only ₹${remaining.toFixed(2)} was creditable on ${fullInvoice.invoice_number || fullInvoice.invoice_id} — rounding dust`
+                };
             }
             if (estTotal < -0.02) {
                 throw new Error(`Credit note ${reference} built a negative total (₹${estTotal.toFixed(2)}) — discount mirroring bug, aborting before Zoho rejects it`);
@@ -334,7 +342,14 @@ async function prepareAndCreateCreditNote({ shopifyOrder, orderId, returnItems, 
     const invoiceStatus = String(fullInvoice.status || originalInvoice.status || '');
     if (invoiceStatus === 'void' || invoiceStatus === 'deleted') {
         console.log(`ℹ️ Zoho ${returnType}: invoice for order #${orderId} is ${invoiceStatus} — the cancellation already reversed it, no credit note raised (${reference})`);
-        return { success: true, creditNoteId: null, invoiceVoided: true, creditNoteTotal: 0, customerId };
+        return {
+            success: true,
+            creditNoteId: null,
+            invoiceVoided: true,
+            creditNoteTotal: 0,
+            customerId,
+            invoiceNumber: fullInvoice.invoice_number || originalInvoice.invoice_number || null
+        };
     }
 
     const creditNotePayload = await buildMirroredCreditNotePayload({
@@ -394,7 +409,15 @@ async function prepareAndCreateCreditNote({ shopifyOrder, orderId, returnItems, 
 
     const cap = capCreditNoteToBalance(creditNotePayload, fullInvoice, reference, returnType);
     if (cap.fullyCredited) {
-        return { success: true, creditNoteId: null, fullyCredited: true, creditNoteTotal: 0, customerId };
+        return {
+            success: true,
+            creditNoteId: null,
+            fullyCredited: true,
+            creditNoteTotal: 0,
+            customerId,
+            creditNoteSkipped: cap.reason || 'invoice has nothing left to credit',
+            invoiceNumber: fullInvoice.invoice_number || fullInvoice.invoice_id || null
+        };
     }
 
     // Ledger rule for this order + invoice. Each trigger names its own
@@ -553,6 +576,11 @@ async function ensureCreditNoteApplied({ creditNote, fullInvoice, reference, ret
  * findable and re-drivable: if the invoice later grows a balance again (a
  * payment refunded, a chargeback, a manual credit) the same apply that failed
  * here becomes the fix, and the sweeper is what notices.
+ *
+ * A `synced` row that raised no document now says why. Usually nothing was owed
+ * (a cancelled order's invoice is void; an earlier note already reversed the
+ * sale), but a bare 'synced' could not be told apart from a return that quietly
+ * booked nothing, and 31 ledger rows were unreadable for exactly that reason.
  */
 function creditNoteLedgerOutcome(result) {
     if (!result || result.success === false) {
@@ -565,6 +593,18 @@ function creditNoteLedgerOutcome(result) {
             ? 'invoice already settled — a refund settles this, not a credit'
             : (result.creditNoteSettlement || 'apply rejected');
         return { status: 'credit_unapplied', message: `Credit note raised but not applied: ${reason}` };
+    }
+    if (!result.creditNoteId && result.invoiceVoided) {
+        return {
+            status: 'synced',
+            message: `no credit note raised: invoice ${result.invoiceNumber || 'unknown'} is void — the cancellation already reversed it`
+        };
+    }
+    if (!result.creditNoteId && result.fullyCredited) {
+        return {
+            status: 'synced',
+            message: `no credit note raised: ${result.creditNoteSkipped || 'invoice already fully credited'}`
+        };
     }
     return { status: 'synced', message: null };
 }
@@ -1052,7 +1092,7 @@ async function handleShopifyRefund(shopifyOrder, refundData) {
             [outcome.status, result.creditNoteId || null, outcome.message, logResult.lastInsertRowid]
         );
 
-        console.log(`✅ Zoho return: order #${orderId} → credit note ${result.creditNoteId || 'created'}${outcome.status === 'credit_unapplied' ? ` — ${outcome.message}` : ''}`);
+        console.log(`✅ Zoho return: order #${orderId} → credit note ${result.creditNoteId || 'created'}${outcome.message ? ` — ${outcome.message}` : ''}`);
         return {
             success: true,
             logId: logResult.lastInsertRowid,
@@ -1137,7 +1177,7 @@ async function handleRTO(shopifyOrder, carrierInfo = {}) {
             [outcome.status, result.creditNoteId || null, outcome.message, logResult.lastInsertRowid]
         );
 
-        console.log(`✅ Zoho RTO: order #${orderId} → credit note ${result.creditNoteId || 'created'}${outcome.status === 'credit_unapplied' ? ` — ${outcome.message}` : ''}`);
+        console.log(`✅ Zoho RTO: order #${orderId} → credit note ${result.creditNoteId || 'created'}${outcome.message ? ` — ${outcome.message}` : ''}`);
         return {
             success: true,
             logId: logResult.lastInsertRowid,
@@ -2130,7 +2170,7 @@ async function handleExchange(shopifyOrder, originalItems, exchangedItems) {
         }
 
         console.log(`✅ Zoho exchange: order #${orderId} → credit note ${result.creditNoteId || 'created'} + replacement invoice ${replacementInvoiceId || 'not created'}`
-            + (savedStatus === 'credit_unapplied' ? ` — ${savedError}` : ''));
+            + (savedError ? ` — ${savedError}` : ''));
         return {
             success: true,
             partialFailure,
@@ -2236,7 +2276,7 @@ async function handleReturnsServerReturn(orderId, returnItems) {
             [outcome.status, result.creditNoteId || null, outcome.message, logResult.lastInsertRowid]
         );
 
-        console.log(`✅ Zoho return (portal): order #${resolvedOrderId} → credit note ${result.creditNoteId || 'created'}${outcome.status === 'credit_unapplied' ? ` — ${outcome.message}` : ''}`);
+        console.log(`✅ Zoho return (portal): order #${resolvedOrderId} → credit note ${result.creditNoteId || 'created'}${outcome.message ? ` — ${outcome.message}` : ''}`);
         return {
             success: true,
             logId: logResult.lastInsertRowid,
@@ -2334,7 +2374,9 @@ async function retryReturn(returnId) {
         [
             result?.success ? (stillUnapplied ? 'credit_unapplied' : 'synced') : 'failed',
             result?.success
-                ? (stillUnapplied ? (result?.statusDetail || 'credit note still cannot be applied — invoice is settled') : null)
+                ? (stillUnapplied
+                    ? (result?.statusDetail || 'credit note still cannot be applied — invoice is settled')
+                    : (result?.statusDetail || null))
                 : (result?.error || 'retry failed'),
             returnId
         ]
