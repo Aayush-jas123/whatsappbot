@@ -1366,6 +1366,43 @@ button, input, select, textarea {
   padding: 8px 4px;
 }
 
+/* Item lines inside a request row. The server projects each request down to
+   two { n, v, q } entries, so this only renders what is already bounded. */
+.desk-re-items {
+  margin-top: 7px;
+  padding-top: 7px;
+  border-top: 1px dashed var(--desk-border);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.desk-re-line {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+.desk-re-name {
+  font-family: 'JetBrains Mono', monospace;
+  font-weight: 700;
+  color: var(--desk-ink);
+  word-break: break-word;
+}
+.desk-re-qty {
+  margin-left: auto;
+  font-family: 'JetBrains Mono', monospace;
+  font-weight: 700;
+  color: var(--desk-sub);
+  flex-shrink: 0;
+}
+.desk-re-offline {
+  margin-top: 8px;
+  font-size: 11.5px;
+  color: var(--desk-muted);
+  text-align: center;
+}
+
 /* ---------- Current Order Details Box ---------- */
 .desk-current-order-box {
   background: var(--desk-card-sub);
@@ -2101,6 +2138,39 @@ button, input, select, textarea {
   gap: 8px;
   margin-top: 4px;
 }
+.desk-composer-actions > .desk-btn:last-child { margin-left: auto; }
+/* AI reply suggestions — monochrome, drafts only, never auto-sent. */
+.desk-ai-box { display: none; }
+.desk-ai-box.open {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 8px;
+  padding: 10px 12px;
+  background: var(--desk-card-sub);
+  border: 1px solid var(--desk-border);
+  border-radius: var(--radius-sm);
+}
+.desk-ai-note { font-size: 12px; color: var(--desk-muted); }
+.desk-ai-err { color: var(--desk-ink); font-weight: 600; }
+.desk-ai-chip {
+  text-align: left;
+  font-size: 13px;
+  line-height: 1.4;
+  font-family: inherit;
+  color: var(--desk-ink);
+  background: #FFFFFF;
+  border: 1px solid var(--desk-border);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  cursor: pointer;
+  transition: border-color .15s ease, background .15s ease;
+}
+.desk-ai-chip:hover {
+  border-color: var(--desk-ink);
+  background: var(--desk-fill);
+}
+.desk-ai-btn { white-space: nowrap; }
 .desk-composer-closed {
   background: var(--desk-card-sub);
   border: 1px solid var(--desk-border);
