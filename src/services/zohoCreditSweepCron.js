@@ -18,7 +18,8 @@ const zohoReturnService = require('./zohoReturnService');
  * the daily Zoho budget is spent.
  *
  * It never refunds and never voids — those move real money and stay a human
- * decision. Anything it cannot apply goes out as `refundOwed` in the log.
+ * decision. Anything it cannot apply goes out as `refundOwed` in the log, which
+ * is a label for credit already settled by coupon, not a payout task.
  *
  * Runs at :40 — the cancel sweep takes :00, the shipment cron :00/:30 and the
  * COD sweep :20, so no two Zoho-writing sweeps queue at the same moment.

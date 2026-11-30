@@ -275,7 +275,7 @@ async function check(name, fn) {
             success: true, creditNoteId: 'CN-1', creditNoteApplied: false, creditNoteSettlement: 'invoice_settled'
         });
         assert.equal(o.status, 'credit_unapplied');
-        assert.match(o.message, /refund/);
+        assert.match(o.message, /cannot be applied/);
     });
     await check('apply rejected is also flagged, with its own reason', async () => {
         const o = creditNoteLedgerOutcome({
@@ -498,7 +498,7 @@ async function check(name, fn) {
         reset({ settled: true });
         // The exact sentence the sweep writes for this shape. Carrying it in the
         // row is what makes this a no-change tick rather than a new verdict.
-        const verdict = '₹2373.10 unapplied on settled invoice OFF/26-27/66628 — refund owed';
+        const verdict = '₹2373.10 unapplied on settled invoice OFF/26-27/66628 — no payout issued, invoice stays paid';
         stubCandidates([{
             id: 9, shopify_order_id: '66628', shopify_return_id: 'portal-return', return_type: 'return_portal',
             zoho_credit_note_id: 'CN-9', status: 'credit_unapplied', error_message: verdict
@@ -546,7 +546,7 @@ async function check(name, fn) {
         // square one, so a changed message counts as a changed verdict.
         assert.equal(calls.update.length, 1);
         assert.match(calls.update[0].sql, /status = \?/);
-        assert.match(String(calls.update[0].params[1]), /refund owed/);
+        assert.match(String(calls.update[0].params[1]), /no payout issued/);
     });
 
     await check('rate limited stops the sweep for the tick', async () => {

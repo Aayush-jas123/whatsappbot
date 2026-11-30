@@ -192,8 +192,9 @@ router.post('/returns/retry/:id', requireAdmin, async (req, res) => {
 // (the historical population a register scan finds), limit to override the
 // per-tick cap, dryRun=false to write.
 //
-// It does not refund. Anything sitting on a settled invoice comes back as
-// refundOwed, which is a money decision for a human.
+// It does not refund and does not void. Anything sitting on a settled invoice
+// comes back as refundOwed, which is a label, not a task: the return was
+// settled with a coupon and the invoice stays paid.
 router.post('/returns/credit-sweep', requireAdmin, async (req, res) => {
     try {
         const dryRun = req.query.dryRun !== 'false' && req.body?.dryRun !== false;

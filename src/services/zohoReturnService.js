@@ -547,10 +547,10 @@ async function ensureCreditNoteApplied({ creditNote, fullInvoice, reference, ret
     // Books answers this call with a rejection, the note stays open forever and
     // the invoice looks untouched. Saying so costs nothing and saves a doomed
     // write against a throttled API — but it is NOT a silent success either:
-    // the money is still owed to the customer, as a refund.
+    // the note is still unapplied, so the row has to carry that reason.
     if (invoiceIsSettled(fresh || fullInvoice)) {
         const invoiceNumber = (fresh || fullInvoice)?.invoice_number || invoiceId;
-        console.log(`ℹ️ Zoho ${returnType}: credit note ${reference} cannot be applied to ${invoiceNumber} — the invoice is already at zero balance (${(fresh || fullInvoice).status || 'settled'}), so ₹${pending.toFixed(2)} is money owed back rather than credit to burn. Note left open.`);
+        console.log(`ℹ️ Zoho ${returnType}: credit note ${reference} cannot be applied to ${invoiceNumber} — the invoice is already at zero balance (${(fresh || fullInvoice).status || 'settled'}), so ₹${pending.toFixed(2)} stays as open credit and the invoice stays paid. Nothing is paid out from here. Note left open.`);
         if (settlement) settlement.reason = 'invoice_settled';
         return false;
     }
@@ -590,7 +590,7 @@ function creditNoteLedgerOutcome(result) {
     // or voided invoice returns creditNoteApplied as undefined, not false.
     if (result.creditNoteId && result.creditNoteApplied === false) {
         const reason = result.creditNoteSettlement === 'invoice_settled'
-            ? 'invoice already settled — a refund settles this, not a credit'
+            ? 'invoice already settled — a credit cannot be applied to it and nothing is paid out from here'
             : (result.creditNoteSettlement || 'apply rejected');
         return { status: 'credit_unapplied', message: `Credit note raised but not applied: ${reason}` };
     }
@@ -2442,8 +2442,11 @@ const sweepCandidateSql = (queueColumn, want) => `
  * live invoice first, because an invoice only becomes applicable after the
  * money comes off it: a reversed payment, a chargeback, a corrected bill or a
  * manual unapply. Those are real, they happen days after the return, and nobody
- * ever looked again. Everything still settled goes out as `refundOwed` for a
- * human to pay — the note is the customer's claim, not junk to delete.
+ * ever looked again. Everything still settled goes out as `refundOwed` - a
+ * label, not a to-do. Business policy is that this system never pays a refund:
+ * a cancellation is refunded where it was taken, and a return is settled with a
+ * compensation coupon. The open note stays as the Books record of the return;
+ * whether to void it is a finance call, never an automated one.
  *
  * Dry run by default, mirroring the COD sweep: all the reads, none of the writes.
  */
@@ -2615,10 +2618,11 @@ async function sweepUnappliedCreditNotes({ limit = CREDIT_SWEEP_LIMIT, dryRun = 
             if (invBalance <= 0.01) {
                 // Nothing to apply against and the note is still worth its full
                 // amount: the customer paid, the money came back as credit and
-                // no document moves it from here. Refund (or agreed store
-                // credit) is the only settlement, and that needs a human.
+                // no document moves it from here, and nothing is paid out: the
+                // customer was already settled (coupon, or the cancellation's
+                // refund). The note stays open as the Books record of the return.
                 stats.refundOwed++;
-                await mark(rows, 'credit_unapplied', `₹${noteBalance.toFixed(2)} unapplied on settled invoice ${inv.invoice_number || invoiceId} — refund owed`, note.creditnote_id);
+                await mark(rows, 'credit_unapplied', `₹${noteBalance.toFixed(2)} unapplied on settled invoice ${inv.invoice_number || invoiceId} — no payout issued, invoice stays paid`, note.creditnote_id);
                 continue;
             }
 
@@ -2648,10 +2652,10 @@ async function sweepUnappliedCreditNotes({ limit = CREDIT_SWEEP_LIMIT, dryRun = 
     }
 
     console.log(`🧾 Zoho credit-note sweep${dryRun ? ' [DRY RUN]' : ''}: ${stats.checked} notes checked (${stats.twinRows} duplicate rows), ${stats.applied} applied, ` +
-        `${stats.alreadySettled} already settled, ${stats.refundOwed} need a refund, ${stats.invoiceVoid} on void invoices, ` +
+        `${stats.alreadySettled} already settled, ${stats.refundOwed} left open, ${stats.invoiceVoid} on void invoices, ` +
         `${stats.noNote} missing in Books, ${stats.failed} errors`);
     if (stats.refundOwed) {
-        console.warn(`   ${stats.refundOwed} note(s) are open customer credit on a paid invoice — no code path settles those, refund them in Shopify/Bank/Cash`);
+        console.warn(`   ${stats.refundOwed} note(s) are open credit on a paid invoice. Nothing is refunded from this system - a cancellation is refunded where it was taken and a return is settled with a coupon, so the note stays as the record and the invoice stays paid.`);
     }
     if (dryRun && stats.wouldApply.length) {
         console.log(`   would apply: ${stats.wouldApply.slice(0, 20).map(w => `#${w.order_id} ${w.note} ₹${w.amount.toFixed(2)} → ${w.invoice}`).join(', ')}` +
@@ -2703,7 +2707,7 @@ async function settleCreditNotesByRefund({ limit = CREDIT_REFUND_LIMIT, dryRun =
     if (process.env.ZOHO_AUTO_SYNC === 'false') return { skipped: 'auto-sync disabled' };
     const fromAccountId = process.env.ZOHO_REFUND_FROM_ACCOUNT_ID || '';
     const refundMode = process.env.ZOHO_REFUND_MODE || 'bank';
-    if (!dryRun && !creditRefundEnabled()) return { skipped: 'refunds_disabled', hint: 'set ZOHO_CREDIT_REFUND_ENABLED=true' };
+    if (!dryRun && !creditRefundEnabled()) return { skipped: 'refunds_disabled', hint: 'policy: this system does not pay refunds - set ZOHO_CREDIT_REFUND_ENABLED=true only with a written finance decision' };
     if (!dryRun && !fromAccountId) return { skipped: 'no_payout_account', hint: 'set ZOHO_REFUND_FROM_ACCOUNT_ID to a Books bank/cash account' };
 
     const budget = refundBudgetRemaining();
