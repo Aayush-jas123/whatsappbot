@@ -643,6 +643,15 @@ async function initializeZohoTables() {
             ALTER TABLE zoho_returns ADD COLUMN IF NOT EXISTS zoho_exchange_invoice_id TEXT
         `).catch(() => { /* older adapters without ALTER support — table recreated below on fresh installs */ });
 
+        // Credit-note sweep cursor. The hourly sweep re-reads rows it cannot
+        // fix (open note, settled invoice), and without a stamp of its own those
+        // rows stay the oldest in the table and monopolise every tick. Kept apart
+        // from updated_at on purpose: updated_at is the sweep's age window, and a
+        // re-check is not a change to what the ledger claims.
+        await pool.query(`
+            ALTER TABLE zoho_returns ADD COLUMN IF NOT EXISTS last_swept_at TIMESTAMPTZ
+        `).catch(() => { /* the sweep falls back to ordering by updated_at */ });
+
         await pool.query(`
             CREATE TABLE IF NOT EXISTS zoho_cod_payments (
                 id SERIAL PRIMARY KEY,

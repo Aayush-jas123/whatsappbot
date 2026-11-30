@@ -43,8 +43,16 @@ CREATE TABLE IF NOT EXISTS zoho_returns (
   -- settled. Not a failure to re-raise — a refund to make.
   error_message TEXT,
   created_at TIMESTAMPTZ DEFAULT NOW(),
-  updated_at TIMESTAMPTZ DEFAULT NOW()
+  updated_at TIMESTAMPTZ DEFAULT NOW(),
+  -- Sweep cursor, not a change to the claim: the hourly credit-note sweep stamps
+  -- this when it re-reads a row it cannot fix, so unfixable rows rotate to the
+  -- tail instead of pinning the queue. updated_at stays "the claim changed".
+  last_swept_at TIMESTAMPTZ
 );
+
+-- Existing installs (initializeZohoTables runs this on boot; kept here so a
+-- manual apply matches). Safe to re-run.
+ALTER TABLE zoho_returns ADD COLUMN IF NOT EXISTS last_swept_at TIMESTAMPTZ;
 
 -- COD payment reconciliation
 CREATE TABLE IF NOT EXISTS zoho_cod_payments (
@@ -79,6 +87,9 @@ CREATE INDEX IF NOT EXISTS idx_zoho_tax_type ON zoho_tax_corrections(correction_
 CREATE INDEX IF NOT EXISTS idx_zoho_tax_created ON zoho_tax_corrections(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_zoho_returns_order ON zoho_returns(shopify_order_id);
 CREATE INDEX IF NOT EXISTS idx_zoho_returns_status ON zoho_returns(status);
+-- The sweep selects one status and walks it oldest-stamp-first; without this the
+-- queue ordering reads the whole table.
+CREATE INDEX IF NOT EXISTS idx_zoho_returns_sweep ON zoho_returns(status, last_swept_at);
 CREATE INDEX IF NOT EXISTS idx_zoho_returns_created ON zoho_returns(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_zoho_cod_order ON zoho_cod_payments(shopify_order_id);
 CREATE INDEX IF NOT EXISTS idx_zoho_cod_status ON zoho_cod_payments(payment_status);

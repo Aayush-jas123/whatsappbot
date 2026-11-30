@@ -1952,9 +1952,14 @@ async function handleExchange(shopifyOrder, originalItems, exchangedItems) {
         return { success: false, error: 'No order identifier' };
     }
 
-    // Idempotency: one active exchange record per order
+    // Idempotency: one active exchange record per order.
+    // credit_unapplied belongs in this list like it does in the other three
+    // writers: the note exists, so a repeat notification must not log a second
+    // row for the same swap. Without it a re-delivered exchange event passes
+    // this guard, gets `alreadyProcessed` from the Books-side dedupe, and lands
+    // as `synced` — quietly erasing the honest flag the settlement fix writes.
     const dupEx = await dbAdapter.query(
-        `SELECT id FROM zoho_returns WHERE shopify_order_id = ? AND return_type = 'exchange' AND status IN ('pending', 'synced')`,
+        `SELECT id FROM zoho_returns WHERE shopify_order_id = ? AND return_type = 'exchange' AND status IN ('pending', 'synced', 'credit_unapplied')`,
         [orderId]
     );
     if (dupEx.length > 0) {
@@ -2364,6 +2369,23 @@ function isZohoRateLimit(err) {
     return /rate limit|429|exponential backoff|exceeded/i.test((err && err.message) || '');
 }
 
+// The queue rotates on last_swept_at when the column is there, and on
+// updated_at when it is not. The rotation exists because the sweep cannot fix
+// most of what it is pointed at: a note on a settled invoice stays exactly as
+// it was, and if nothing stamps the row, those rows keep the oldest timestamp in
+// the table and every tick re-reads the same unfixable pile while a fresh
+// return waits a full pass for its first look.
+let sweepRotates = true;
+
+const sweepCandidateSql = (queueColumn, want) => `
+    SELECT id, shopify_order_id, shopify_return_id, return_type, zoho_credit_note_id, status, error_message
+    FROM zoho_returns
+    WHERE status = 'credit_unapplied'
+      AND zoho_credit_note_id IS NOT NULL
+      AND ${queueColumn} <= NOW() - INTERVAL '5 minutes'
+      AND updated_at >= NOW() - ${CREDIT_SWEEP_WINDOW_DAYS} * INTERVAL '1 day'
+    ORDER BY ${queueColumn} ASC LIMIT ${want}`;
+
 /**
  * Retry the credit-note applications the invoice refused.
  *
@@ -2409,15 +2431,17 @@ async function sweepUnappliedCreditNotes({ limit = CREDIT_SWEEP_LIMIT, dryRun = 
             cleaned
         );
     } else {
-        candidates = await dbAdapter.query(
-            `SELECT id, shopify_order_id, shopify_return_id, return_type, zoho_credit_note_id, status, error_message
-             FROM zoho_returns
-             WHERE status = 'credit_unapplied'
-               AND zoho_credit_note_id IS NOT NULL
-               AND updated_at <= NOW() - INTERVAL '5 minutes'
-               AND updated_at >= NOW() - ${CREDIT_SWEEP_WINDOW_DAYS} * INTERVAL '1 day'
-             ORDER BY updated_at ASC LIMIT ${want}`
-        );
+        try {
+            candidates = await dbAdapter.query(sweepCandidateSql(
+                sweepRotates ? 'COALESCE(last_swept_at, updated_at)' : 'updated_at', want));
+        } catch (e) {
+            // An install whose ALTER never ran must keep sweeping, not throw
+            // every hour. Degrade to the pre-rotation ordering and say so once.
+            if (!sweepRotates || !/last_swept_at/.test(e.message)) throw e;
+            sweepRotates = false;
+            console.warn(`⚠️ Zoho credit-note sweep: no last_swept_at column (${e.message}) — rotating on updated_at`);
+            candidates = await dbAdapter.query(sweepCandidateSql('updated_at', want));
+        }
     }
 
     const stats = {
@@ -2443,18 +2467,46 @@ async function sweepUnappliedCreditNotes({ limit = CREDIT_SWEEP_LIMIT, dryRun = 
     }
 
     // One place decides what the ledger may claim, so a row and its twin can
-    // never disagree. Rows already carrying the target status are left alone —
-    // rewriting the same message every hour is churn, not information.
+    // never disagree. Two unrelated things get written, and only the one that
+    // actually moved is sent:
+    //   · the verdict — status plus the sentence explaining it. Rewritten when
+    //     either differs, because "same status, better reason" is news while
+    //     re-sending the identical sentence every hour is churn.
+    //   · the rotation stamp — every row that STAYS unapplied goes to the tail
+    //     of the queue. Deliberately not the same as updated_at: that column
+    //     doubles as the sweep's age window, and a note nobody can apply has to
+    //     be able to grow old and drop out.
     async function mark(rows, status, message, noteId) {
         if (dryRun) return;
         for (const r of rows) {
-            if (r.status === status) continue;
-            await dbAdapter.run(
-                noteId
-                    ? `UPDATE zoho_returns SET status = ?, error_message = ?, zoho_credit_note_id = ?, updated_at = NOW() WHERE id = ?`
-                    : `UPDATE zoho_returns SET status = ?, error_message = ?, updated_at = NOW() WHERE id = ?`,
-                noteId ? [status, message, String(noteId), r.id] : [status, message, r.id]
-            );
+            const changed = r.status !== status
+                || String(r.error_message || '') !== String(message || '');
+            const rotate = sweepRotates && status === 'credit_unapplied';
+            if (!changed && !rotate) continue;
+
+            const build = (withStamp) => {
+                const sets = [], params = [];
+                if (changed) {
+                    sets.push('status = ?', 'error_message = ?');
+                    params.push(status, message);
+                    if (noteId) { sets.push('zoho_credit_note_id = ?'); params.push(String(noteId)); }
+                    sets.push('updated_at = NOW()');
+                }
+                if (withStamp) sets.push('last_swept_at = NOW()');
+                params.push(r.id);
+                return { sql: `UPDATE zoho_returns SET ${sets.join(', ')} WHERE id = ?`, params };
+            };
+
+            try {
+                const write = build(rotate);
+                await dbAdapter.run(write.sql, write.params);
+            } catch (e) {
+                if (!rotate || !/last_swept_at/.test(e.message)) throw e;
+                sweepRotates = false;
+                console.warn(`⚠️ Zoho credit-note sweep: cannot stamp last_swept_at (${e.message}) — rotating on updated_at`);
+                const write = build(false);
+                await dbAdapter.run(write.sql, write.params);
+            }
         }
     }
 

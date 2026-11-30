@@ -475,11 +475,14 @@ async function check(name, fn) {
         assert.equal(calls.update.length, 1, 'only the row whose claim changed is rewritten');
     });
 
-    await check('a row already carrying the verdict is not rewritten every tick', async () => {
+    await check('a row already carrying the verdict is re-queued, not rewritten', async () => {
         reset({ settled: true });
+        // The exact sentence the sweep writes for this shape. Carrying it in the
+        // row is what makes this a no-change tick rather than a new verdict.
+        const verdict = '₹2373.10 unapplied on settled invoice OFF/26-27/66628 — refund owed';
         stubCandidates([{
             id: 9, shopify_order_id: '66628', shopify_return_id: 'portal-return', return_type: 'return_portal',
-            zoho_credit_note_id: 'CN-9', status: 'credit_unapplied', error_message: 'already reported'
+            zoho_credit_note_id: 'CN-9', status: 'credit_unapplied', error_message: verdict
         }]);
         notes.push({
             creditnote_id: 'CN-9', creditnote_number: 'CN/26-27/08542', reference_number: 'RETP-66628',
@@ -487,7 +490,44 @@ async function check(name, fn) {
         });
         const stats = await zohoReturnService.sweepUnappliedCreditNotes({ dryRun: false, orderIds: ['66628'] });
         assert.equal(stats.refundOwed, 1);
-        assert.equal(calls.update.length, 0, 'no churn: same status, same row');
+        assert.equal(calls.update.length, 1, 'one write, and it is the queue stamp');
+        assert.match(calls.update[0].sql, /last_swept_at = NOW\(\)/,
+            'a row the sweep cannot fix must move to the tail, or it pins the head forever');
+        assert.doesNotMatch(calls.update[0].sql, /status = \?/, 'the verdict did not change, so it is not rewritten');
+        assert.doesNotMatch(calls.update[0].sql, /updated_at/,
+            'updated_at is the sweep age window — a re-check must not renew it');
+    });
+
+    await check('the hourly tick walks the queue by the sweep stamp', async () => {
+        reset({ settled: true });
+        let sql = '';
+        dbAdapter.query = async (q) => {
+            if (/FROM zoho_returns/.test(q)) { sql = q; return []; }
+            return [];
+        };
+        const stats = await zohoReturnService.sweepUnappliedCreditNotes({ dryRun: true });
+        assert.equal(stats.checked, 0);
+        assert.match(sql, /COALESCE\(last_swept_at, updated_at\)/);
+        assert.match(sql, /ORDER BY COALESCE\(last_swept_at, updated_at\) ASC/);
+    });
+
+    await check('a verdict with a new reason is written even when the status matches', async () => {
+        reset({ settled: true });
+        stubCandidates([{
+            id: 11, shopify_order_id: '66628', shopify_return_id: 'portal-return', return_type: 'return_portal',
+            zoho_credit_note_id: 'CN-9', status: 'credit_unapplied', error_message: 'Credit note raised but not applied: apply rejected'
+        }]);
+        notes.push({
+            creditnote_id: 'CN-9', creditnote_number: 'CN/26-27/08542', reference_number: 'RETP-66628',
+            status: 'open', total: 2373.10, balance: 2373.10, balance_amount: 2373.10, invoice_id: 'INV-66628'
+        });
+        await zohoReturnService.sweepUnappliedCreditNotes({ dryRun: false, orderIds: ['66628'] });
+        // The live path blamed the apply; the sweep has read the invoice and knows
+        // it is a settled one. Losing that sentence would send an operator back to
+        // square one, so a changed message counts as a changed verdict.
+        assert.equal(calls.update.length, 1);
+        assert.match(calls.update[0].sql, /status = \?/);
+        assert.match(String(calls.update[0].params[1]), /refund owed/);
     });
 
     await check('rate limited stops the sweep for the tick', async () => {
@@ -682,6 +722,28 @@ async function check(name, fn) {
         // Half-booked outranks the credit-note verdict: retryReturn must pick it up.
         assert.equal(res.status, 'failed');
         assert.match(res.statusDetail, /replacement invoice not created/);
+    });
+    await check('a repeat exchange notification cannot erase the unapplied flag', async () => {
+        reset({ settled: true });
+        stubExchangePlumbing();
+        // The exchange idempotency guard used to list only pending/synced, so a
+        // re-delivered event walked straight past it, logged a second row and
+        // reported the duplicate note as a fresh success.
+        let sawFlag = false;
+        dbAdapter.query = async (sql) => {
+            if (/return_type = 'exchange'/.test(sql)) {
+                sawFlag = sql.includes('credit_unapplied');
+                return sawFlag ? [{ id: 741 }] : [];
+            }
+            return [];
+        };
+        const res = await zohoReturnService.handleExchange(
+            { ...shopifyOrder, financial_status: 'paid' }, exOriginal, exReplacement);
+        assert.equal(sawFlag, true, 'the exchange dedupe must recognise credit_unapplied');
+        assert.equal(res.alreadyProcessed, true);
+        assert.equal(res.logId, 741, 'the existing row is the answer, not a new one');
+        assert.equal(notes.length, 0, 'no second credit note for the same swap');
+        assert.equal(calls.update.length, 0, 'nothing rewrites the flagged row');
     });
 
     delete process.env.ZOHO_CREDIT_REFUND_ENABLED;
