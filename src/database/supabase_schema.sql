@@ -218,6 +218,11 @@ CREATE TABLE IF NOT EXISTS store_shoppers (
 CREATE INDEX IF NOT EXISTS idx_store_shoppers_phone ON store_shoppers(phone);
 CREATE INDEX IF NOT EXISTS idx_store_shoppers_order_id ON store_shoppers(order_id);
 CREATE INDEX IF NOT EXISTS idx_store_shoppers_gokwik_order_id ON store_shoppers(gokwik_order_id);
+-- Zoho cancel sweep: orders the hub knows are cancelled, in order-number order.
+-- Without this the sweep's candidate query sort-walks the whole order_id btree
+-- (57k rows, a few hundred flagged) and blows the 30s statement timeout, so the
+-- hourly tick throws before voiding anything.
+CREATE INDEX IF NOT EXISTS idx_ss_shopify_cancelled_order ON store_shoppers(order_id) WHERE shopify_cancelled_at IS NOT NULL;
 
 -- Shopper Confirmations table (for deduplication)
 CREATE TABLE IF NOT EXISTS shopper_confirmations (

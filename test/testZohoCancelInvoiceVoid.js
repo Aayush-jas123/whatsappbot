@@ -258,13 +258,17 @@ const base = 'https://stub.myshopify.com/admin/api/2024-01/';
     } });
 
     let clearedFlags = [];
+    let reconcileFlags = [];
     // Stubs the whole outside world the sweep touches: hub rows, the Shopify
     // cancelled-order poll, the per-order verification read, and Zoho.
     //
     // The hub stub honours the ORDER BY direction and LIMIT because the sweep
     // now picks candidates from both ends of the queue; a stub that answered the
     // same rows either way would let a broken tier pass unnoticed.
-    function stubSweep({ hub = [], discovered = [], marked = [], shopify = () => null }) {
+    function stubSweep({ hub = [], hubAll = null, discovered = [], cancelledAll = null, marked = [], shopify = () => null }) {
+        // Hub rows that exist but are not flagged yet — what reconciliation may
+        // legitimately turn on. Everything in `hub` is already flagged.
+        const unflagged = (hubAll || hub).filter(o => !hub.includes(o));
         zoho.searchInvoice = async (filters = {}) => {
             calls.push(`search:${filters.reference_number}`);
             return registry[String(filters.reference_number)] || [];
@@ -272,10 +276,29 @@ const base = 'https://stub.myshopify.com/admin/api/2024-01/';
         dbAdapter.run = async (sql, params) => {
             if (/UPDATE zoho_sync_log/.test(sql)) syncMarks.push(params[1]);
             if (/SET shopify_cancelled_at = NULL/.test(sql)) clearedFlags.push(params[0]);
+            if (/SET shopify_cancelled_at = NOW\(\)/.test(sql)) {
+                const hit = (params || []).map(String)
+                    .filter(p => !p.startsWith('#'))
+                    .filter(p => unflagged.includes(p));
+                hit.forEach(p => { unflagged.splice(unflagged.indexOf(p), 1); hub.push(p); });
+                reconcileFlags.push(...hit);
+                return { changes: hit.length };
+            }
             return { changes: 1 };
         };
         dbAdapter.query = async (sql, params = []) => {
             if (/COUNT\(\*\)::int AS n FROM zoho_sync_log/.test(sql)) return [{ n: 0 }];
+            // queue depth: the flagged hub rows, as a single count
+            if (/COUNT\(DISTINCT REGEXP_REPLACE/.test(sql)) return [{ n: hub.length }];
+            // reconcile's "cancelled but nothing was flagged for it" read. Must be
+            // matched before the hub branch: this SQL names store_shoppers too.
+            if (/NOT EXISTS/.test(sql)) {
+                const bare = (params || []).map(String).filter(p => !p.startsWith('#'))
+                    .filter(p => /^[0-9]+$/.test(p));
+                return [...new Set(bare)]
+                    .filter(o => !hub.includes(o) && !marked.includes(o))
+                    .map(order_id => ({ order_id }));
+            }
             if (/FROM store_shoppers s/.test(sql)) {
                 const desc = /ORDER BY order_id DESC/.test(sql);
                 const want = Number(params[params.length - 1]);
@@ -300,9 +323,12 @@ const base = 'https://stub.myshopify.com/admin/api/2024-01/';
             // Models the real REST contract: the two-"l" filter returns cancelled
             // orders (each with cancelled_at); anything else behaves like
             // status=any and returns live orders, which is exactly the trap the
-            // discovery pass must survive.
+            // discovery pass must survive. The reconciliation scan is the one
+            // that passes created_at_min rather than updated_at_min.
             if (/status=cancelled/.test(url)) {
-                return { headers: {}, data: { orders: discovered.map(n => ({
+                const list = /created_at_min/.test(url) ? (cancelledAll || discovered) : discovered;
+                if (/created_at_min/.test(url)) calls.push('scan:cancelled-set');
+                return { headers: {}, data: { orders: list.map(n => ({
                     order_number: Number(n), cancelled_at: '2026-11-20T00:00:00Z'
                 })) } };
             }
@@ -455,6 +481,62 @@ const base = 'https://stub.myshopify.com/admin/api/2024-01/';
     const backlogOnly = await svc.findCancelCandidates(10, { freshShare: 0 });
     check('candidates: share 0 restores oldest-first only',
         backlogOnly.length === 10 && backlogOnly.every(c => Number(c.order_id) <= 43109));
+
+    // 19. Reconciliation: a cancellation older than the discovery window must
+    //     still reach the queue. The window is keyed on updated_at, and a
+    //     cancellation is normally the last update an order ever gets, so
+    //     without this pass an order missed on the day is invisible forever.
+    reset();
+    reconcileFlags = [];
+    registry['43050'] = [inv('INV19', '43050')];
+    stubSweep({
+        hub: [], hubAll: [], discovered: [], cancelledAll: ['43050'], marked: [],
+        shopify: n => ({ order_number: Number(n), cancelled_at: '2026-11-20T00:00:00Z', fulfillments: [] })
+    });
+    const sweepR = await svc.sweepCancelledInvoices({ limit: 10 });
+    check('reconcile: out-of-window cancellation still reversed',
+        calls.includes('void:INV19') && sweepR.voided === 1 && sweepR.fromShopify === 1);
+    check('reconcile: counted as an order with no hub row', sweepR.reconciledOrphans === 1);
+
+    // 20. Reconciliation writes the hub flag when there IS a hub row, so the
+    //     order drains through the normal (verified, tiered) queue.
+    reset();
+    reconcileFlags = [];
+    registry['43051'] = [inv('INV20', '43051')];
+    stubSweep({
+        hub: [], hubAll: ['43051'], discovered: [], cancelledAll: ['43051'], marked: [],
+        shopify: n => ({ order_number: Number(n), cancelled_at: '2026-11-20T00:00:00Z', fulfillments: [] })
+    });
+    const sweepR2 = await svc.sweepCancelledInvoices({ limit: 10 });
+    check('reconcile: unflagged hub row gets flagged', reconcileFlags.includes('43051') && sweepR2.reconciled === 1);
+    check('reconcile: flagged row drains via the hub feed',
+        calls.includes('void:INV20') && sweepR2.fromHub === 1 && sweepR2.fromShopify === 0);
+
+    // 21. Cost gate: the full cancelled-set scan is a few dozen Shopify calls,
+    //     so a tick that already has work must not pay for it.
+    reset();
+    stubSweep({
+        hub: Array.from({ length: 45 }, (_, i) => String(43200 + i)),
+        hubAll: Array.from({ length: 45 }, (_, i) => String(43200 + i)),
+        discovered: [], cancelledAll: ['43060'], marked: [],
+        shopify: n => ({ order_number: Number(n), cancelled_at: '2026-11-20T00:00:00Z', fulfillments: [] })
+    });
+    const sweepBusy = await svc.sweepCancelledInvoices({ limit: 10 });
+    check('reconcile: skipped while the queue is full',
+        !calls.includes('scan:cancelled-set') && sweepBusy.reconciled === 0);
+
+    // 22. An order already handed to a human stays handed. Reconciliation reads
+    //     Shopify's cancelled set, which never shrinks, so the sync-row status
+    //     is the only thing keeping finished orders out of the queue.
+    reset();
+    registry['43052'] = [inv('INV21', '43052')];
+    stubSweep({
+        hub: [], hubAll: [], discovered: [], cancelledAll: ['43052'], marked: ['43052'],
+        shopify: n => ({ order_number: Number(n), cancelled_at: '2026-11-20T00:00:00Z', fulfillments: [] })
+    });
+    const sweepDone = await svc.sweepCancelledInvoices({ limit: 10 });
+    check('reconcile: already-reversed order not re-queued',
+        !calls.includes('void:INV21') && sweepDone.checked === 0);
 
     console.log(failures ? `\n❌ ${failures} check(s) failed` : '\n🎉 all checks passed');
     process.exit(failures ? 1 : 0);

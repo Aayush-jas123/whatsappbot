@@ -52,6 +52,8 @@ const MIN_ACCEPTABLE = 200;
     // sweep's hub feed; only the 26h discovery window can ever reach it.
     const flaggedSet = new Set(flagged.map(r => r.order_id));
 
+    // The UPDATE must be idempotent, and it is: only rows still flagged are
+    // touched, so a re-run after a timeout finishes the job rather than undoing it.
     console.log(`   ${flagged.length - falseFlags.length} confirmed by Shopify`);
     console.log(`   ${falseFlags.length} NOT cancelled in Shopify → flag must go`);
     console.log(`   Shopify cancellations with no hub flag: ${Math.max(0, cancelled.size - flaggedSet.size)} (most have no store_shoppers row at all; discovery reverses those directly)`);
@@ -74,19 +76,23 @@ const MIN_ACCEPTABLE = 200;
         process.exit(0);
     }
 
-    // Chunked so a five-digit IN list cannot outgrow the driver's parameter cap
-    const chunk = 500;
+    // Chunked, and matched on the raw column: REGEXP_REPLACE(order_id,'^#','')
+    // cannot use idx_store_shoppers_order_id and timed out as a seq scan over
+    // 57k rows. Hub rows store either form, so both are passed explicitly.
+    const chunk = 300;
     let cleared = 0;
     for (let i = 0; i < falseFlags.length; i += chunk) {
         const ids = falseFlags.slice(i, i + chunk);
+        const both = [...ids, ...ids.map(id => `#${id}`)];
         const { changes } = await dbAdapter.run(
             `UPDATE store_shoppers SET shopify_cancelled_at = NULL, updated_at = NOW()
-             WHERE REGEXP_REPLACE(order_id, '^#', '') IN (${ids.map(() => '?').join(',')})
+             WHERE order_id IN (${both.map(() => '?').join(',')})
                AND shopify_cancelled_at IS NOT NULL`,
-            ids);
+            both);
         cleared += changes || 0;
+        process.stdout.write(`\r   cleared ${cleared} of ${falseFlags.length}...`);
     }
-    console.log(`\n✅ cleared ${cleared} false cancellation flag(s) across ${Math.ceil(falseFlags.length / chunk) || 0} statement(s)`);
+    console.log(`\n\n✅ cleared ${cleared} false cancellation flag(s) in ${Math.ceil(falseFlags.length / chunk)} statement(s)`);
 
     const stuck = await dbAdapter.query(
         `SELECT COUNT(DISTINCT REGEXP_REPLACE(s.order_id, '^#', ''))::int AS pending

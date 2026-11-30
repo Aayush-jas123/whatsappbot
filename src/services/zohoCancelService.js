@@ -16,6 +16,14 @@
  * while the ~2.3k historical invoices keep draining, and it stops when the daily
  * Zoho call budget is spent.
  *
+ * THE QUEUE IS RECONCILED, NOT REMEMBERED. An order's cancellation is normally
+ * the last thing that happens to it, so a rolling "updated in the last N hours"
+ * discovery window only ever queues what it catches on the day — measured on
+ * live data, 99 cancelled orders held a live invoice with a sync row still
+ * reading 'synced' and nothing on either feed could still see them. So a tick
+ * with an idle queue rebuilds the queue from Shopify's complete cancelled set
+ * (reconcileHubCancelFlags), including the orders that have no hub row at all.
+ *
  * Safety rules — the authority is Shopify, never a local flag:
  *   • Nothing is voided on a DB flag alone — Shopify is asked first and must
  *     report cancelled_at. A stale/wrong flag can therefore never void a live
@@ -56,6 +64,10 @@ const SWEEP_DAILY_BUDGET = parseInt(process.env.ZOHO_CANCEL_SWEEP_DAILY_BUDGET |
 // rest of the tick still drains oldest-first so history keeps shrinking.
 const FRESH_SHARE = Math.min(0.9, Math.max(0, parseFloat(process.env.ZOHO_CANCEL_SWEEP_FRESH_SHARE || '0.5')));
 const DISCOVERY_HOURS = parseInt(process.env.ZOHO_CANCEL_DISCOVERY_HOURS || '26', 10);
+// Full cancelled-set reconciliation of the hub flag, for cancellations that
+// slipped out of the discovery window. Off-switch for when the ledger is being
+// reconciled by hand.
+const RECONCILE_ENABLED = process.env.ZOHO_CANCEL_RECONCILE !== 'false';
 const SWEEP_ENABLED = process.env.ZOHO_CANCEL_SWEEP_ENABLED !== 'false';
 // Kill-switches for the two destructive branches, so accounting can stop
 // either one from Render env without a redeploy.
@@ -399,16 +411,22 @@ async function clearHubCancelFlag(orderNumber) {
  * from the lowest, so neither tier can starve the other. One query per end is
  * cheaper than ordering on a computed recency column and cannot disagree with
  * itself about which rows were already taken.
+ *
+ * The predicate is shared with countCancelCandidates() so the queue-depth check
+ * that paces reconciliation can never measure a different queue than this picks
+ * from.
  */
+const CANDIDATE_FROM = `FROM store_shoppers s
+     JOIN zoho_sync_log z ON z.shopify_order_id = REGEXP_REPLACE(s.order_id, '^#', '')
+     WHERE s.shopify_cancelled_at IS NOT NULL
+       AND z.status IN ('synced', 'pending', 'retry')
+       AND REGEXP_REPLACE(s.order_id, '^#', '') ~ '^[0-9]+$'`;
+
 async function findCancelCandidates(limit, { freshShare = FRESH_SHARE } = {}) {
     const freshWant = Math.min(limit, Math.max(0, Math.round(limit * freshShare)));
     const backlogWant = Math.max(0, limit - freshWant);
 
-    const where = `FROM store_shoppers s
-         JOIN zoho_sync_log z ON z.shopify_order_id = REGEXP_REPLACE(s.order_id, '^#', '')
-         WHERE s.shopify_cancelled_at IS NOT NULL
-           AND z.status IN ('synced', 'pending', 'retry')
-           AND REGEXP_REPLACE(s.order_id, '^#', '') ~ '^[0-9]+$'`;
+    const where = CANDIDATE_FROM;
     // A zero row is expressed as a skipped query, not a LIMIT 0: an empty tier
     // must never fall through to whatever the driver does with a zero limit.
     const pick = (dir, want) => want > 0
@@ -425,6 +443,102 @@ async function findCancelCandidates(limit, { freshShare = FRESH_SHARE } = {}) {
     const taken = new Set(fresh.map(c => c.order_id));
     const backlog = await pick('ASC', backlogWant + taken.size);
     return [...fresh, ...backlog.filter(c => !taken.has(c.order_id)).slice(0, backlogWant)];
+}
+
+/** How much work the hub feed currently holds. Same predicate as the picker. */
+async function countCancelCandidates() {
+    try {
+        const rows = await dbAdapter.query(`SELECT COUNT(DISTINCT REGEXP_REPLACE(s.order_id, '^#', ''))::int AS n ${CANDIDATE_FROM}`);
+        return rows[0]?.n || 0;
+    } catch (err) {
+        console.warn(`⚠️ Zoho cancel sweep: could not measure the queue: ${err.message}`);
+        return -1;
+    }
+}
+
+/**
+ * Flag every hub row for an order Shopify says is cancelled, not just the ones
+ * a rolling update window happened to catch.
+ *
+ * WHY THIS EXISTS: the flag was only ever set by discoverShopifyCancellations(),
+ * which looks at orders UPDATED in the last DISCOVERY_HOURS. A cancellation is
+ * usually the last thing to touch an order, so it leaves that window within a
+ * day and can never come back — measured on live data: 99 orders were cancelled
+ * in Shopify with an un-reversed invoice and a sync row still reading 'synced',
+ * none of them flagged, so the queue reported itself empty and idle while a
+ * real backlog sat outside the window. Reconciling against the complete set
+ * makes the queue reflect Shopify's ledger instead of a 26-hour slice of it.
+ *
+ * It runs only when the queue is short, which is exactly when the window feed
+ * has nothing left to offer; a tick that already has work skips it entirely.
+ * Writing the flag is safe (nothing is voided from a flag alone — every
+ * candidate is re-verified against Shopify first), and it is idempotent.
+ *
+ * Returns `unqueued`: cancelled orders whose sync row is still live but which
+ * have NO store_shoppers row to flag. A direct website order takes its invoice
+ * from the create webhook and never touches the hub, so the flag can never
+ * reach it — those numbers go straight into the sweep's second feed.
+ */
+async function reconcileHubCancelFlags({ queueDepth = 0, force = false } = {}) {
+    if (!RECONCILE_ENABLED) return { flagged: 0, unqueued: [], skipped: 'disabled' };
+    if (!force && queueDepth >= SWEEP_LIMIT) {
+        return { flagged: 0, unqueued: [], skipped: `queue already holds ${queueDepth}` };
+    }
+
+    let cancelled;
+    try {
+        cancelled = await fetchCancelledOrderNumbers();
+    } catch (err) {
+        console.warn(`⚠️ Zoho cancel reconcile: could not list Shopify cancellations: ${err.message}`);
+        return { flagged: 0, unqueued: [], error: err.message };
+    }
+    if (!cancelled.size) return { flagged: 0, unqueued: [], seen: 0 };
+
+    // Both spellings of the order number go in the IN list: hub rows store one
+    // of each, and stripping the '#' inside the predicate instead would turn an
+    // index lookup into a sequential scan over 57k rows (which timed out).
+    const ids = [...cancelled];
+    const chunk = 400;
+    let flagged = 0;
+    const unqueued = [];
+    for (let i = 0; i < ids.length; i += chunk) {
+        const both = ids.slice(i, i + chunk).flatMap(id => [id, `#${id}`]);
+        try {
+            const { changes } = await dbAdapter.run(
+                `UPDATE store_shoppers SET shopify_cancelled_at = NOW(), updated_at = NOW()
+                 WHERE shopify_cancelled_at IS NULL AND order_id IN (${both.map(() => '?').join(',')})`,
+                both
+            );
+            flagged += changes || 0;
+        } catch (err) {
+            console.warn(`⚠️ Zoho cancel reconcile: could not flag rows ${i}..${i + chunk}: ${err.message}`);
+            return { flagged, unqueued, seen: ids.length, error: err.message };
+        }
+
+        try {
+            const orphans = await dbAdapter.query(
+                `SELECT DISTINCT z.shopify_order_id AS order_id FROM zoho_sync_log z
+                 WHERE z.status IN ('synced', 'pending', 'retry')
+                   AND z.shopify_order_id IN (${both.map(() => '?').join(',')})
+                   AND NOT EXISTS (
+                       SELECT 1 FROM store_shoppers s
+                       WHERE s.shopify_cancelled_at IS NOT NULL
+                         AND REGEXP_REPLACE(s.order_id, '^#', '') = z.shopify_order_id)`,
+                both
+            );
+            for (const o of orphans) {
+                if (/^[0-9]+$/.test(String(o.order_id))) unqueued.push(String(o.order_id));
+            }
+        } catch (err) {
+            console.warn(`⚠️ Zoho cancel reconcile: could not find hub-less cancellations in ${i}..${i + chunk}: ${err.message}`);
+        }
+    }
+
+    if (flagged || unqueued.length) {
+        console.log(`🔧 Zoho cancel reconcile: ${flagged} hub row(s) flagged from Shopify's cancelled set `
+            + `(${ids.length} cancelled, ${queueDepth} already queued, ${unqueued.length} with no hub row)`);
+    }
+    return { flagged, unqueued, seen: ids.length };
 }
 
 /**
@@ -602,6 +716,15 @@ async function sweepCancelledInvoices({ limit = SWEEP_LIMIT, dryRun = false } = 
         ? { flagged: 0, seen: 0, names: [], skipped: 'dry run' }
         : await discoverShopifyCancellations();
 
+    // The rolling window above cannot see a cancellation it missed days ago, so
+    // an idle queue is not an empty backlog. Reconcile the flag against
+    // Shopify's full cancelled set whenever a tick would otherwise have no
+    // work; a tick that already has work leaves it alone.
+    const queueDepth = dryRun ? 0 : await countCancelCandidates();
+    const reconciled = dryRun
+        ? { flagged: 0, skipped: 'dry run' }
+        : await reconcileHubCancelFlags({ queueDepth });
+
     const hubCandidates = await findCancelCandidates(want);
     const queued = new Set(hubCandidates.map(c => c.order_id));
 
@@ -613,7 +736,7 @@ async function sweepCancelledInvoices({ limit = SWEEP_LIMIT, dryRun = false } = 
     // reason the hub pick takes a fresh tier: a cancellation nobody has seen
     // yet is the one worth reversing first.
     const alreadyReversed = await findMarkedCancelled();
-    const fromShopify = (discovery.names || [])
+    const fromShopify = [...new Set([...(discovery.names || []), ...(reconciled.unqueued || [])])]
         .filter(n => /^[0-9]+$/.test(n) && !queued.has(n) && !alreadyReversed.has(n))
         .sort((a, b) => Number(b) - Number(a))
         .slice(0, Math.max(0, want - hubCandidates.length))
@@ -625,7 +748,8 @@ async function sweepCancelledInvoices({ limit = SWEEP_LIMIT, dryRun = false } = 
         paymentsRemoved: 0, notCancelledInShopify: 0,
         noInvoice: 0, alreadyVoid: 0, errors: 0, rateLimited: false,
         fromHub: hubCandidates.length, fromShopify: fromShopify.length,
-        discoveryDropped: discovery.dropped || 0, dryRun
+        discoveryDropped: discovery.dropped || 0, reconciled: reconciled.flagged,
+        reconciledOrphans: (reconciled.unqueued || []).length, dryRun
     };
 
     for (const { order_id: orderId } of candidates) {
@@ -690,7 +814,9 @@ async function sweepCancelledInvoices({ limit = SWEEP_LIMIT, dryRun = false } = 
         + `${stats.noInvoice} without invoice, ${stats.alreadyVoid} already void, `
         + `${stats.notCancelledInShopify} not cancelled in Shopify, ${stats.errors} errors`
         + (discovery.seen ? ` | discovery: ${discovery.flagged} newly flagged of ${discovery.seen} recently cancelled`
-            + (stats.discoveryDropped ? ` (${stats.discoveryDropped} rejected: no cancelled_at)` : '') : ''));
+            + (stats.discoveryDropped ? ` (${stats.discoveryDropped} rejected: no cancelled_at)` : '') : '')
+        + (reconciled.flagged || reconciled.error || reconciled.skipped
+            ? ` | reconcile: ${reconciled.flagged} flagged${reconciled.skipped ? ` (${reconciled.skipped})` : ''}${reconciled.error ? ` (failed: ${reconciled.error})` : ''}` : ''));
 
     return stats;
 }
@@ -700,6 +826,8 @@ module.exports = {
     voidInvoiceForCancelledOrder,
     sweepCancelledInvoices,
     findCancelCandidates,
+    countCancelCandidates,
+    reconcileHubCancelFlags,
     clearHubCancelFlag,
     discoverShopifyCancellations,
     fetchCancelledOrderNumbers,

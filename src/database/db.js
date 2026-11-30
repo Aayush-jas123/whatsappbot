@@ -475,6 +475,12 @@ async function initializeShoppersTable() {
     await pool.query('CREATE INDEX IF NOT EXISTS idx_store_shoppers_phone ON store_shoppers(phone)');
     await pool.query('CREATE INDEX IF NOT EXISTS idx_store_shoppers_order_id ON store_shoppers(order_id)');
     await pool.query('CREATE INDEX IF NOT EXISTS idx_store_shoppers_gokwik_order_id ON store_shoppers(gokwik_order_id)');
+    // Partial index for the Zoho cancel sweep. The sweep's candidate query
+    // orders the flagged subset and takes the top rows; without this index
+    // Postgres walks the full order_id btree looking for flagged rows (57k rows,
+    // almost none flagged) and blows the 30s statement timeout, so the hourly
+    // tick throws before voiding anything and the backlog never moves.
+    await pool.query('CREATE INDEX IF NOT EXISTS idx_ss_shopify_cancelled_order ON store_shoppers(order_id) WHERE shopify_cancelled_at IS NOT NULL');
     
     console.log('✅ Shoppers table initialized');
   } catch (error) {
