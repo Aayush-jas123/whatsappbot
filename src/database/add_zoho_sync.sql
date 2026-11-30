@@ -37,6 +37,10 @@ CREATE TABLE IF NOT EXISTS zoho_returns (
   original_items JSONB,
   corrected_items JSONB,
   status TEXT DEFAULT 'pending',
+  -- pending / synced / retrying / failed / credit_unapplied
+  -- credit_unapplied = the note exists in Books but the invoice refused it
+  -- (nothing left to apply against), so the customer still has not been
+  -- settled. Not a failure to re-raise — a refund to make.
   error_message TEXT,
   created_at TIMESTAMPTZ DEFAULT NOW(),
   updated_at TIMESTAMPTZ DEFAULT NOW()

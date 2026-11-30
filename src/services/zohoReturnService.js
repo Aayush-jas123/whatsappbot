@@ -447,15 +447,38 @@ async function prepareAndCreateCreditNote({ shopifyOrder, orderId, returnItems, 
     const creditNote = await zohoService.createCreditNote(creditNotePayload);
     const creditNoteTotal = parseFloat(creditNote?.total) || 0;
     // Returned so an exchange caller can retry once the payment move has
-    // opened the invoice — see handleExchange step 3a.
-    const creditNoteApplied = await ensureCreditNoteApplied({ creditNote, fullInvoice, reference, returnType });
+    // opened the invoice — see handleExchange step 3a. `settlement` is filled
+    // in on the way out so the caller can tell WHY it came back false.
+    const settlement = {};
+    const creditNoteApplied = await ensureCreditNoteApplied({ creditNote, fullInvoice, reference, returnType, settlement });
     return {
         success: true,
         creditNoteId: creditNote?.creditnote_id || null,
         creditNoteTotal,
         creditNoteApplied,
+        creditNoteSettlement: settlement.reason || (creditNoteApplied ? 'applied' : 'unknown'),
         customerId
     };
+}
+
+/**
+ * True when an invoice has no outstanding balance left to apply against.
+ *
+ * "Zero" arrives two opposite ways — the customer paid, or earlier credit notes
+ * covered the invoice — and this predicate deliberately does not care which:
+ * neither case is fixed by sending an apply request, because Books rejects an
+ * application against a settled document. Telling them apart needs the note
+ * arithmetic (see scripts/register_unapplied_credit_notes.js), not the status.
+ *
+ * A missing balance field reads as NOT settled: the apply is cheap and the
+ * invoice may simply have been fetched from an endpoint that omits it.
+ */
+function invoiceIsSettled(invoice) {
+    if (!invoice) return false;
+    const status = String(invoice.status || '').toLowerCase();
+    if (status === 'void' || status === 'deleted' || status === 'cancelled') return true;
+    if (invoice.balance === undefined || invoice.balance === null || invoice.balance === '') return false;
+    return Math.round((parseFloat(invoice.balance) || 0) * 100) / 100 <= 0.01;
 }
 
 /**
@@ -467,8 +490,13 @@ async function prepareAndCreateCreditNote({ shopifyOrder, orderId, returnItems, 
  * re-read after creation (Books has by then applied it if it was going to) and
  * only the difference is applied. Failure is non-fatal: the credit note itself
  * is valid and merely sits as customer credit.
+ *
+ * `settlement` is an optional plain object the caller passes to learn the
+ * reason (`applied` / `invoice_settled` / `apply_failed` / `unread`). The
+ * return value stays a plain boolean so the existing exchange retries are
+ * unaffected.
  */
-async function ensureCreditNoteApplied({ creditNote, fullInvoice, reference, returnType }) {
+async function ensureCreditNoteApplied({ creditNote, fullInvoice, reference, returnType, settlement }) {
     const creditNoteId = creditNote?.creditnote_id;
     const invoiceId = fullInvoice?.invoice_id;
     const amount = Math.round((parseFloat(creditNote?.total) || 0) * 100) / 100;
@@ -476,8 +504,9 @@ async function ensureCreditNoteApplied({ creditNote, fullInvoice, reference, ret
 
     const before = Math.round((parseFloat(fullInvoice?.credits_applied) || 0) * 100) / 100;
     let after = before;
+    let fresh = null;
     try {
-        const fresh = await zohoService.getInvoice(invoiceId);
+        fresh = await zohoService.getInvoice(invoiceId);
         after = Math.round((parseFloat(fresh?.credits_applied) || 0) * 100) / 100;
     } catch (e) {
         // State unknown — an over-application is rejected by Books rather than
@@ -485,16 +514,59 @@ async function ensureCreditNoteApplied({ creditNote, fullInvoice, reference, ret
     }
 
     const pending = Math.round(Math.max(0, amount - Math.max(0, after - before)) * 100) / 100;
-    if (pending <= 0.01) return true;
+    if (pending <= 0.01) {
+        if (settlement) settlement.reason = 'applied';
+        return true;
+    }
+
+    // The common portal case, and the reason "the return never shows in Zoho":
+    // the order was paid before it came back, so there is no balance to credit.
+    // Books answers this call with a rejection, the note stays open forever and
+    // the invoice looks untouched. Saying so costs nothing and saves a doomed
+    // write against a throttled API — but it is NOT a silent success either:
+    // the money is still owed to the customer, as a refund.
+    if (invoiceIsSettled(fresh || fullInvoice)) {
+        const invoiceNumber = (fresh || fullInvoice)?.invoice_number || invoiceId;
+        console.log(`ℹ️ Zoho ${returnType}: credit note ${reference} cannot be applied to ${invoiceNumber} — the invoice is already at zero balance (${(fresh || fullInvoice).status || 'settled'}), so ₹${pending.toFixed(2)} is money owed back rather than credit to burn. Note left open.`);
+        if (settlement) settlement.reason = 'invoice_settled';
+        return false;
+    }
 
     try {
         await zohoService.applyCreditNote(creditNoteId, invoiceId, pending);
         console.log(`✅ Zoho ${returnType}: credit note ${reference} applied to invoice ${fullInvoice.invoice_number || invoiceId} (₹${pending.toFixed(2)})`);
+        if (settlement) settlement.reason = 'applied';
         return true;
     } catch (e) {
         console.warn(`⚠️ Zoho ${returnType}: credit note ${reference} could not be applied to invoice ${fullInvoice.invoice_number || invoiceId} (${e.message}) — it remains as customer credit`);
+        if (settlement) settlement.reason = 'apply_failed';
         return false;
     }
+}
+
+/**
+ * What the returns ledger should claim after a credit note was raised.
+ *
+ * `synced` used to mean only "we called Zoho and nothing threw", which covered
+ * both a reversed invoice and a note nobody could ever apply — so the second
+ * group was invisible on purpose. It now has its own status, which keeps it
+ * findable and re-drivable: if the invoice later grows a balance again (a
+ * payment refunded, a chargeback, a manual credit) the same apply that failed
+ * here becomes the fix, and the sweeper is what notices.
+ */
+function creditNoteLedgerOutcome(result) {
+    if (!result || result.success === false) {
+        return { status: 'failed', message: (result && result.error) || 'credit note creation failed' };
+    }
+    // Only a note we actually created can be "unapplied" — an already-credited
+    // or voided invoice returns creditNoteApplied as undefined, not false.
+    if (result.creditNoteId && result.creditNoteApplied === false) {
+        const reason = result.creditNoteSettlement === 'invoice_settled'
+            ? 'invoice already settled — a refund settles this, not a credit'
+            : (result.creditNoteSettlement || 'apply rejected');
+        return { status: 'credit_unapplied', message: `Credit note raised but not applied: ${reason}` };
+    }
+    return { status: 'synced', message: null };
 }
 
 // A rendered line carries its GST split as flat rates (that is what Books
@@ -920,7 +992,7 @@ async function handleShopifyRefund(shopifyOrder, refundData) {
     // Idempotency: same Shopify refund delivered twice → one credit note only
     if (refundId) {
         const dup = await dbAdapter.query(
-            `SELECT id FROM zoho_returns WHERE shopify_return_id = ? AND return_type = 'return' AND status IN ('pending', 'synced')`,
+            `SELECT id FROM zoho_returns WHERE shopify_return_id = ? AND return_type = 'return' AND status IN ('pending', 'synced', 'credit_unapplied')`,
             [refundId]
         );
         if (dup.length > 0) {
@@ -974,16 +1046,19 @@ async function handleShopifyRefund(shopifyOrder, refundData) {
         }
 
         // Update return log
+        const outcome = creditNoteLedgerOutcome(result);
         await dbAdapter.run(
-            `UPDATE zoho_returns SET status = ?, zoho_credit_note_id = ?, updated_at = NOW() WHERE id = ?`,
-            ['synced', result.creditNoteId || null, logResult.lastInsertRowid]
+            `UPDATE zoho_returns SET status = ?, zoho_credit_note_id = ?, error_message = ?, updated_at = NOW() WHERE id = ?`,
+            [outcome.status, result.creditNoteId || null, outcome.message, logResult.lastInsertRowid]
         );
 
-        console.log(`✅ Zoho return: order #${orderId} → credit note ${result.creditNoteId || 'created'}`);
+        console.log(`✅ Zoho return: order #${orderId} → credit note ${result.creditNoteId || 'created'}${outcome.status === 'credit_unapplied' ? ` — ${outcome.message}` : ''}`);
         return {
             success: true,
             logId: logResult.lastInsertRowid,
-            creditNoteId: result.creditNoteId
+            creditNoteId: result.creditNoteId,
+            status: outcome.status,
+            statusDetail: outcome.message
         };
 
     } catch (err) {
@@ -1012,7 +1087,7 @@ async function handleRTO(shopifyOrder, carrierInfo = {}) {
 
     // Idempotency: one active RTO credit note per order
     const dup = await dbAdapter.query(
-        `SELECT id FROM zoho_returns WHERE shopify_order_id = ? AND return_type = 'rto' AND status IN ('pending', 'synced')`,
+        `SELECT id FROM zoho_returns WHERE shopify_order_id = ? AND return_type = 'rto' AND status IN ('pending', 'synced', 'credit_unapplied')`,
         [orderId]
     );
     if (dup.length > 0) {
@@ -1056,16 +1131,19 @@ async function handleRTO(shopifyOrder, carrierInfo = {}) {
             reference
         });
 
+        const outcome = creditNoteLedgerOutcome(result);
         await dbAdapter.run(
-            `UPDATE zoho_returns SET status = ?, zoho_credit_note_id = ?, updated_at = NOW() WHERE id = ?`,
-            ['synced', result.creditNoteId || null, logResult.lastInsertRowid]
+            `UPDATE zoho_returns SET status = ?, zoho_credit_note_id = ?, error_message = ?, updated_at = NOW() WHERE id = ?`,
+            [outcome.status, result.creditNoteId || null, outcome.message, logResult.lastInsertRowid]
         );
 
-        console.log(`✅ Zoho RTO: order #${orderId} → credit note ${result.creditNoteId || 'created'}`);
+        console.log(`✅ Zoho RTO: order #${orderId} → credit note ${result.creditNoteId || 'created'}${outcome.status === 'credit_unapplied' ? ` — ${outcome.message}` : ''}`);
         return {
             success: true,
             logId: logResult.lastInsertRowid,
-            creditNoteId: result.creditNoteId
+            creditNoteId: result.creditNoteId,
+            status: outcome.status,
+            statusDetail: outcome.message
         };
 
     } catch (err) {
@@ -1936,6 +2014,10 @@ async function handleExchange(shopifyOrder, originalItems, exchangedItems) {
         //    for the replacement moves onto the replacement invoice.
         let paymentMove = null;
         let paymentSettle = null;
+        // Step 3a is the only chance an exchange note gets on a paid order, so
+        // step 5 has to know whether it landed. Without this the flag stays
+        // invisible to the ledger write below.
+        let noteReappliedAfterMove = false;
         if (replacementInvoice?.invoice_id && fullInvoice) {
             try {
                 paymentMove = await moveExchangePayments({
@@ -1966,6 +2048,7 @@ async function handleExchange(shopifyOrder, originalItems, exchangedItems) {
                     reference,
                     returnType: 'exchange'
                 });
+                noteReappliedAfterMove = applied;
                 console.log(`🔁 Zoho exchange: order #${orderId} — credit note ${reference} `
                     + (applied ? 'applied once the payment move opened the invoice'
                         : 'still unapplied after the payment move'));
@@ -2014,8 +2097,17 @@ async function handleExchange(shopifyOrder, originalItems, exchangedItems) {
         //    replacement invoice is only half booked — record it as a failure so
         //    retryReturn (or the bulk backfill) picks the order up again.
         const partialFailure = (exchangedItems || []).length > 0 && !replacementInvoiceId;
-        const savedStatus = partialFailure ? 'failed' : 'synced';
-        const savedError = partialFailure ? `replacement invoice not created for order #${orderId}` : null;
+        // The same lie the return paths used to tell lived here too: this wrote
+        // `synced` whenever a replacement invoice existed, whether or not the
+        // credit note ever reached the invoice. Exchanges are the single
+        // biggest population in the register for exactly that reason.
+        const outcome = noteReappliedAfterMove
+            ? { status: 'synced', message: null }
+            : creditNoteLedgerOutcome(result);
+        const savedStatus = partialFailure ? 'failed' : outcome.status;
+        const savedError = partialFailure
+            ? `replacement invoice not created for order #${orderId}`
+            : outcome.message;
         if (partialFailure) {
             console.error(`❌ Zoho exchange: order #${orderId} has no replacement invoice — flagged for retry`);
         }
@@ -2032,7 +2124,8 @@ async function handleExchange(shopifyOrder, originalItems, exchangedItems) {
             );
         }
 
-        console.log(`✅ Zoho exchange: order #${orderId} → credit note ${result.creditNoteId || 'created'} + replacement invoice ${replacementInvoiceId || 'not created'}`);
+        console.log(`✅ Zoho exchange: order #${orderId} → credit note ${result.creditNoteId || 'created'} + replacement invoice ${replacementInvoiceId || 'not created'}`
+            + (savedStatus === 'credit_unapplied' ? ` — ${savedError}` : ''));
         return {
             success: true,
             partialFailure,
@@ -2041,6 +2134,8 @@ async function handleExchange(shopifyOrder, originalItems, exchangedItems) {
             replacementInvoiceId,
             paymentMove,
             paymentSettle,
+            status: savedStatus,
+            statusDetail: savedError,
             originalItems,
             exchangedItems
         };
@@ -2071,7 +2166,7 @@ async function handleReturnsServerReturn(orderId, returnItems) {
 
     // Idempotency: one credit note per order for returns-server returns
     const dup = await dbAdapter.query(
-        `SELECT id FROM zoho_returns WHERE shopify_order_id = ? AND return_type = 'return_portal' AND status IN ('pending', 'synced')`,
+        `SELECT id FROM zoho_returns WHERE shopify_order_id = ? AND return_type = 'return_portal' AND status IN ('pending', 'synced', 'credit_unapplied')`,
         [resolvedOrderId]
     );
     if (dup.length > 0) {
@@ -2130,16 +2225,19 @@ async function handleReturnsServerReturn(orderId, returnItems) {
             extraNotes: 'Return processed via returns portal'
         });
 
+        const outcome = creditNoteLedgerOutcome(result);
         await dbAdapter.run(
-            `UPDATE zoho_returns SET status = ?, zoho_credit_note_id = ?, updated_at = NOW() WHERE id = ?`,
-            ['synced', result.creditNoteId || null, logResult.lastInsertRowid]
+            `UPDATE zoho_returns SET status = ?, zoho_credit_note_id = ?, error_message = ?, updated_at = NOW() WHERE id = ?`,
+            [outcome.status, result.creditNoteId || null, outcome.message, logResult.lastInsertRowid]
         );
 
-        console.log(`✅ Zoho return (portal): order #${resolvedOrderId} → credit note ${result.creditNoteId || 'created'}`);
+        console.log(`✅ Zoho return (portal): order #${resolvedOrderId} → credit note ${result.creditNoteId || 'created'}${outcome.status === 'credit_unapplied' ? ` — ${outcome.message}` : ''}`);
         return {
             success: true,
             logId: logResult.lastInsertRowid,
-            creditNoteId: result.creditNoteId
+            creditNoteId: result.creditNoteId,
+            status: outcome.status,
+            statusDetail: outcome.message
         };
 
     } catch (err) {
@@ -2180,8 +2278,21 @@ async function handleRTOByOrderId(orderId, carrierInfo = {}) {
  * Retry a failed return/RTO.
  */
 async function retryReturn(returnId) {
-    const rows = await dbAdapter.query('SELECT * FROM zoho_returns WHERE id = ? AND status = ?', [returnId, 'failed']);
-    if (rows.length === 0) return { success: false, error: 'Return not found or not in failed state' };
+    // 'credit_unapplied' rows belong here too: the document exists but the
+    // invoice refused it, and if the invoice has since grown a balance (payment
+    // reversed, chargeback, manual credit) this retry is what finally lands it.
+    // A 'pending' row older than an hour is one whose handler died mid-flight
+    // (the catch below never ran) — it has no document and no second chance
+    // unless somebody drives it, which is how the 29 Sep rows are still sitting
+    // there. A young pending row is simply in flight and must not be retried.
+    const rows = await dbAdapter.query(
+        `SELECT * FROM zoho_returns
+         WHERE id = ?
+           AND (status IN ('failed', 'credit_unapplied')
+                OR (status = 'pending' AND created_at < NOW() - INTERVAL '1 hour'))`,
+        [returnId]
+    );
+    if (rows.length === 0) return { success: false, error: 'Return not found or not in a retryable state' };
 
     const row = rows[0];
     const originalItems = typeof row.original_items === 'string' ? JSON.parse(row.original_items) : row.original_items;
@@ -2199,17 +2310,444 @@ async function retryReturn(returnId) {
         result = await handleRTO({ order_number: row.shopify_order_id, line_items: originalItems }, { awb: row.shopify_return_id });
     } else if (row.return_type === 'exchange') {
         result = await handleExchange({ order_number: row.shopify_order_id }, originalItems, correctedItems);
+    } else if (row.return_type === 'return_portal') {
+        // Must not fall through to handleShopifyRefund: that names the note
+        // RET-<order> and dedupes on a refund id the portal never had, so a
+        // retried portal return documented itself under a second reference.
+        result = await handleReturnsServerReturn(row.shopify_order_id, originalItems);
     } else {
         result = await handleShopifyRefund({ order_number: row.shopify_order_id }, { id: row.shopify_return_id, line_items: originalItems });
     }
 
     // Resolve this row's state from the outcome: a successful retry is no longer
-    // a failure (the fresh row carries the document ids).
+    // a failure (the fresh row carries the document ids). A retry that raised
+    // the note but still could not apply it is NOT a success either — that is
+    // the very state this row was in, and writing 'synced' would hide it again.
+    const stillUnapplied = result?.status === 'credit_unapplied';
     await dbAdapter.run(
         `UPDATE zoho_returns SET status = ?, error_message = ?, updated_at = NOW() WHERE id = ?`,
-        [result?.success ? 'synced' : 'failed', result?.success ? null : (result?.error || 'retry failed'), returnId]
+        [
+            result?.success ? (stillUnapplied ? 'credit_unapplied' : 'synced') : 'failed',
+            result?.success
+                ? (stillUnapplied ? (result?.statusDetail || 'credit note still cannot be applied — invoice is settled') : null)
+                : (result?.error || 'retry failed'),
+            returnId
+        ]
     );
     return result;
+}
+
+// ============================================================
+// UNAPPLIED CREDIT NOTE SWEEP
+// ============================================================
+
+const CREDIT_SWEEP_LIMIT = parseInt(process.env.ZOHO_CREDIT_SWEEP_LIMIT || '40', 10);
+const CREDIT_SWEEP_DAILY_BUDGET = parseInt(process.env.ZOHO_CREDIT_SWEEP_DAILY_BUDGET || '150', 10);
+const CREDIT_SWEEP_WINDOW_DAYS = parseInt(process.env.ZOHO_CREDIT_SWEEP_WINDOW_DAYS || '120', 10);
+const CREDIT_SWEEP_ENABLED = process.env.ZOHO_CREDIT_SWEEP_ENABLED !== 'false';
+
+// Per-process, because no column records "the sweeper re-applied this". The
+// candidate set is already bounded by status; the budget exists only so a
+// restart loop cannot keep writing to Zoho all day.
+let sweepBudgetDay = null;
+let sweepBudgetUsed = 0;
+function sweepBudgetRemaining() {
+    const today = new Date().toISOString().split('T')[0];
+    if (sweepBudgetDay !== today) { sweepBudgetDay = today; sweepBudgetUsed = 0; }
+    return Math.max(0, CREDIT_SWEEP_DAILY_BUDGET - sweepBudgetUsed);
+}
+
+// A throttled read must never be mistaken for "this note does not exist": the
+// sweep would then mark the whole backlog as lost and an operator would go
+// hunting documents that are sitting in Books just fine.
+function isZohoRateLimit(err) {
+    return /rate limit|429|exponential backoff|exceeded/i.test((err && err.message) || '');
+}
+
+/**
+ * Retry the credit-note applications the invoice refused.
+ *
+ * A return on a PAID order books a perfectly good credit note that can never be
+ * applied — there is no outstanding balance to apply it against — so the note
+ * sits `open`, `credits_applied` stays ₹0 and the invoice reads as though the
+ * return never happened. That is the whole of "returns aren't registering in
+ * Zoho", and the ledger made it invisible by writing `synced` for it.
+ *
+ * This sweep does NOT refund anybody. It only ever does the thing the original
+ * flow tried to do (link an existing note to its invoice), and it re-checks the
+ * live invoice first, because an invoice only becomes applicable after the
+ * money comes off it: a reversed payment, a chargeback, a corrected bill or a
+ * manual unapply. Those are real, they happen days after the return, and nobody
+ * ever looked again. Everything still settled goes out as `refundOwed` for a
+ * human to pay — the note is the customer's claim, not junk to delete.
+ *
+ * Dry run by default, mirroring the COD sweep: all the reads, none of the writes.
+ */
+async function sweepUnappliedCreditNotes({ limit = CREDIT_SWEEP_LIMIT, dryRun = true, orderIds = null } = {}) {
+    if (!CREDIT_SWEEP_ENABLED) return { skipped: 'disabled' };
+    if (process.env.ZOHO_AUTO_SYNC === 'false') return { skipped: 'auto-sync disabled' };
+
+    const budget = sweepBudgetRemaining();
+    if (!dryRun && budget <= 0) {
+        console.log(`⏸️ Zoho credit-note sweep: daily budget spent (${sweepBudgetUsed}/${CREDIT_SWEEP_DAILY_BUDGET} writes today) — next tick tomorrow`);
+        return { skipped: 'daily_budget', writes_today: sweepBudgetUsed };
+    }
+    const want = Math.max(1, Math.min(limit, dryRun ? limit : budget));
+
+    let candidates;
+    if (Array.isArray(orderIds) && orderIds.length) {
+        // Operator-driven: feed it the rows a register scan flagged, including
+        // historical ones still claiming `synced`.
+        const cleaned = orderIds.map(o => String(o).replace(/^#/, '')).filter(Boolean);
+        const placeholders = cleaned.map(() => '?').join(',');
+        candidates = await dbAdapter.query(
+            `SELECT id, shopify_order_id, shopify_return_id, return_type, zoho_credit_note_id, status, error_message
+             FROM zoho_returns
+             WHERE zoho_credit_note_id IS NOT NULL
+               AND REGEXP_REPLACE(shopify_order_id, '^#', '') IN (${placeholders})
+             ORDER BY updated_at ASC`,
+            cleaned
+        );
+    } else {
+        candidates = await dbAdapter.query(
+            `SELECT id, shopify_order_id, shopify_return_id, return_type, zoho_credit_note_id, status, error_message
+             FROM zoho_returns
+             WHERE status = 'credit_unapplied'
+               AND zoho_credit_note_id IS NOT NULL
+               AND updated_at <= NOW() - INTERVAL '5 minutes'
+               AND updated_at >= NOW() - ${CREDIT_SWEEP_WINDOW_DAYS} * INTERVAL '1 day'
+             ORDER BY updated_at ASC LIMIT ${want}`
+        );
+    }
+
+    const stats = {
+        checked: 0, applied: 0, alreadySettled: 0, refundOwed: 0, invoiceVoid: 0,
+        noNote: 0, failed: 0, twinRows: 0, rateLimited: false, dryRun,
+        wouldApply: [], errors: []
+    };
+
+    // Several ledger rows can name ONE credit note — every retry logs its own
+    // row and keeps the document id, so order #64133 turns up twice on
+    // CN/26-27/09826. Applying the same note twice is not a second credit:
+    // Books refuses the repeat and the sweep reports a phantom error. So each
+    // note is worked once and its verdict is carried across its twins.
+    const queue = [];
+    const byNote = new Map();
+    for (const row of candidates) {
+        const key = String(row.zoho_credit_note_id);
+        const seen = byNote.get(key);
+        if (seen) { seen.twins.push(row); stats.twinRows++; continue; }
+        const entry = { row, twins: [] };
+        byNote.set(key, entry);
+        queue.push(entry);
+    }
+
+    // One place decides what the ledger may claim, so a row and its twin can
+    // never disagree. Rows already carrying the target status are left alone —
+    // rewriting the same message every hour is churn, not information.
+    async function mark(rows, status, message, noteId) {
+        if (dryRun) return;
+        for (const r of rows) {
+            if (r.status === status) continue;
+            await dbAdapter.run(
+                noteId
+                    ? `UPDATE zoho_returns SET status = ?, error_message = ?, zoho_credit_note_id = ?, updated_at = NOW() WHERE id = ?`
+                    : `UPDATE zoho_returns SET status = ?, error_message = ?, updated_at = NOW() WHERE id = ?`,
+                noteId ? [status, message, String(noteId), r.id] : [status, message, r.id]
+            );
+        }
+    }
+
+    for (const { row, twins } of queue) {
+        const orderId = String(row.shopify_order_id).replace(/^#/, '');
+        const rows = [row, ...twins];
+        stats.checked++;
+        try {
+            let note = null;
+            try {
+                note = await zohoService.getCreditNote(row.zoho_credit_note_id);
+            } catch (e) {
+                if (isZohoRateLimit(e)) throw e;
+                // The id may be stale (note deleted/recreated in Books). Retry
+                // through the reference, which is the durable key — RET- rows
+                // carry the Shopify refund id, the others are exact.
+                const wanted = creditNoteReference(orderId, row.return_type, row.shopify_return_id || '');
+                const found = await zohoService.searchCreditNotes({ reference_number: wanted });
+                note = found[0] || null;
+                if (!note) {
+                    // Nothing under the exact name (a note renamed by hand, or a
+                    // row logged before the naming rule settled). Widen to the
+                    // order and take one of our own prefixes.
+                    const loose = await zohoService.searchCreditNotes({ search_text: orderId });
+                    const prefix = wanted.split('-')[0];
+                    note = loose.find(cn => String(cn.reference_number || '').startsWith(`${prefix}-${orderId}`)) || null;
+                }
+            }
+            if (!note) {
+                stats.noNote++;
+                stats.errors.push(`#${orderId}: ledger has note id ${row.zoho_credit_note_id} but Books has nothing under that reference`);
+                continue;
+            }
+
+            const noteBalance = Math.round((parseFloat(note.balance_amount ?? note.balance) || 0) * 100) / 100;
+            if (String(note.status) === 'closed' || noteBalance <= 0.01) {
+                // Already consumed — someone applied it by hand, or the exchange
+                // flow's payment move let a later retry land it. The claim was
+                // just never written back here.
+                stats.alreadySettled++;
+                await mark(rows, 'synced', null, note.creditnote_id);
+                continue;
+            }
+
+            const invoiceId = note.invoice_id;
+            if (!invoiceId) {
+                stats.failed++;
+                stats.errors.push(`#${orderId}: credit note ${note.creditnote_number || note.creditnote_id} is not linked to any invoice`);
+                continue;
+            }
+            const inv = await zohoService.getInvoice(invoiceId);
+            if (!inv) {
+                stats.failed++;
+                stats.errors.push(`#${orderId}: invoice ${invoiceId} unreadable`);
+                continue;
+            }
+            if (['void', 'deleted'].includes(String(inv.status))) {
+                stats.invoiceVoid++;
+                await mark(rows, 'synced', `invoice ${inv.invoice_number || invoiceId} is void — the cancellation already reversed this`, note.creditnote_id);
+                continue;
+            }
+
+            const invBalance = Math.round((parseFloat(inv.balance) || 0) * 100) / 100;
+            if (invBalance <= 0.01) {
+                // Nothing to apply against and the note is still worth its full
+                // amount: the customer paid, the money came back as credit and
+                // no document moves it from here. Refund (or agreed store
+                // credit) is the only settlement, and that needs a human.
+                stats.refundOwed++;
+                await mark(rows, 'credit_unapplied', `₹${noteBalance.toFixed(2)} unapplied on settled invoice ${inv.invoice_number || invoiceId} — refund owed`, note.creditnote_id);
+                continue;
+            }
+
+            const amount = Math.min(noteBalance, invBalance);
+            if (dryRun) {
+                stats.wouldApply.push({
+                    order_id: orderId, id: row.id, note: note.creditnote_number || String(note.creditnote_id),
+                    invoice: inv.invoice_number || String(invoiceId), amount, duplicate_rows: twins.length
+                });
+                continue;
+            }
+
+            await zohoService.applyCreditNote(note.creditnote_id, invoiceId, amount);
+            stats.applied++;
+            sweepBudgetUsed++;
+            await mark(rows, 'synced', null, note.creditnote_id);
+            console.log(`✅ Zoho credit sweep: applied ${note.creditnote_number || note.creditnote_id} (₹${amount.toFixed(2)}) to ${inv.invoice_number || invoiceId} for order #${orderId}${twins.length ? ` (${twins.length} duplicate row(s) synced too)` : ''}`);
+        } catch (err) {
+            stats.failed++;
+            stats.errors.push(`#${orderId}: ${err.message}`);
+            if (isZohoRateLimit(err)) {
+                console.warn(`⏳ Zoho credit-note sweep: rate limited at order #${orderId} after ${stats.applied} application(s) — resuming next tick`);
+                stats.rateLimited = true;
+                break;
+            }
+        }
+    }
+
+    console.log(`🧾 Zoho credit-note sweep${dryRun ? ' [DRY RUN]' : ''}: ${stats.checked} notes checked (${stats.twinRows} duplicate rows), ${stats.applied} applied, ` +
+        `${stats.alreadySettled} already settled, ${stats.refundOwed} need a refund, ${stats.invoiceVoid} on void invoices, ` +
+        `${stats.noNote} missing in Books, ${stats.failed} errors`);
+    if (stats.refundOwed) {
+        console.warn(`   ${stats.refundOwed} note(s) are open customer credit on a paid invoice — no code path settles those, refund them in Shopify/Bank/Cash`);
+    }
+    if (dryRun && stats.wouldApply.length) {
+        console.log(`   would apply: ${stats.wouldApply.slice(0, 20).map(w => `#${w.order_id} ${w.note} ₹${w.amount.toFixed(2)} → ${w.invoice}`).join(', ')}` +
+            (stats.wouldApply.length > 20 ? ` … (+${stats.wouldApply.length - 20} more)` : ''));
+    }
+    return stats;
+}
+
+// ============================================================
+// CREDIT NOTE REFUNDS (money out — not credit applied)
+// ============================================================
+
+const CREDIT_REFUND_LIMIT = parseInt(process.env.ZOHO_CREDIT_REFUND_LIMIT || '20', 10);
+const CREDIT_REFUND_DAILY_BUDGET = parseInt(process.env.ZOHO_CREDIT_REFUND_DAILY_BUDGET || '25', 10);
+const CREDIT_REFUND_WINDOW_DAYS = parseInt(process.env.ZOHO_CREDIT_REFUND_WINDOW_DAYS || '180', 10);
+// Deliberately off unless switched on by hand: applying a note corrects a
+// document, refunding one moves cash. Two independent env vars have to be set
+// before a single rupee leaves, and the payout account cannot be guessed. Read
+// per call rather than captured at load, so a plan run and a paid run can never
+// disagree about which switches were on.
+function creditRefundEnabled() {
+    return process.env.ZOHO_CREDIT_REFUND_ENABLED === 'true';
+}
+
+let refundBudgetDay = null;
+let refundBudgetUsed = 0;
+function refundBudgetRemaining() {
+    const today = new Date().toISOString().split('T')[0];
+    if (refundBudgetDay !== today) { refundBudgetDay = today; refundBudgetUsed = 0; }
+    return Math.max(0, CREDIT_REFUND_DAILY_BUDGET - refundBudgetUsed);
+}
+
+/**
+ * Close the credit notes that no invoice can absorb.
+ *
+ * The sweep hands back everything it cannot apply as `credit_unapplied` — that
+ * is money the business owes the customer, sitting in Books as an open document
+ * with a `synced`-looking ledger row. This plans that population, and only pays
+ * it when an operator has said so twice: `ZOHO_CREDIT_REFUND_ENABLED=true` and a
+ * real `ZOHO_REFUND_FROM_ACCOUNT_ID` (the account the cash leaves). Without the
+ * account id the run refuses rather than inventing a bank entry, because our
+ * token cannot even read the chart of accounts (`/accounts` answers 401 here).
+ *
+ * Reads live state per note before deciding: an invoice that has become payable
+ * since (payment reversed, order corrected) belongs to the sweep, not here.
+ * Dry run by default.
+ */
+async function settleCreditNotesByRefund({ limit = CREDIT_REFUND_LIMIT, dryRun = true, orderIds = null } = {}) {
+    if (process.env.ZOHO_AUTO_SYNC === 'false') return { skipped: 'auto-sync disabled' };
+    const fromAccountId = process.env.ZOHO_REFUND_FROM_ACCOUNT_ID || '';
+    const refundMode = process.env.ZOHO_REFUND_MODE || 'bank';
+    if (!dryRun && !creditRefundEnabled()) return { skipped: 'refunds_disabled', hint: 'set ZOHO_CREDIT_REFUND_ENABLED=true' };
+    if (!dryRun && !fromAccountId) return { skipped: 'no_payout_account', hint: 'set ZOHO_REFUND_FROM_ACCOUNT_ID to a Books bank/cash account' };
+
+    const budget = refundBudgetRemaining();
+    if (!dryRun && budget <= 0) {
+        console.log(`⏸️ Zoho credit-note refunds: daily budget spent (${refundBudgetUsed}/${CREDIT_REFUND_DAILY_BUDGET} refunds today)`);
+        return { skipped: 'daily_budget', refunds_today: refundBudgetUsed };
+    }
+    const want = Math.max(1, Math.min(limit, dryRun ? limit : budget));
+
+    let candidates;
+    if (Array.isArray(orderIds) && orderIds.length) {
+        const cleaned = orderIds.map(o => String(o).replace(/^#/, '')).filter(Boolean);
+        const placeholders = cleaned.map(() => '?').join(',');
+        candidates = await dbAdapter.query(
+            `SELECT id, shopify_order_id, shopify_return_id, return_type, zoho_credit_note_id, status, error_message
+             FROM zoho_returns
+             WHERE zoho_credit_note_id IS NOT NULL
+               AND REGEXP_REPLACE(shopify_order_id, '^#', '') IN (${placeholders})
+             ORDER BY updated_at ASC`,
+            cleaned
+        );
+    } else {
+        candidates = await dbAdapter.query(
+            `SELECT id, shopify_order_id, shopify_return_id, return_type, zoho_credit_note_id, status, error_message
+             FROM zoho_returns
+             WHERE status = 'credit_unapplied'
+               AND zoho_credit_note_id IS NOT NULL
+               AND updated_at >= NOW() - ${CREDIT_REFUND_WINDOW_DAYS} * INTERVAL '1 day'
+             ORDER BY updated_at ASC LIMIT ${want}`
+        );
+    }
+
+    const stats = {
+        checked: 0, refunded: 0, alreadyClosed: 0, invoiceStillDue: 0, noNote: 0,
+        twinRows: 0, failed: 0, rateLimited: false, dryRun,
+        payout_account: fromAccountId || null, refund_mode: refundMode,
+        wouldRefund: [], errors: []
+    };
+
+    const queue = [];
+    const byNote = new Map();
+    for (const row of candidates) {
+        const key = String(row.zoho_credit_note_id);
+        const seen = byNote.get(key);
+        if (seen) { seen.twins.push(row); stats.twinRows++; continue; }
+        const entry = { row, twins: [] };
+        byNote.set(key, entry);
+        queue.push(entry);
+    }
+
+    async function markRefund(rows, status, message, noteId) {
+        if (dryRun) return;
+        for (const r of rows) {
+            // Handing a note back to the sweep keeps the same status, so a
+            // status-only check would either never report the change or report
+            // it every hour. The verdict text is what changed, so that's what
+            // has to differ before a row is rewritten.
+            if (r.status === status && String(r.error_message || '') === String(message || '')) continue;
+            await dbAdapter.run(
+                `UPDATE zoho_returns SET status = ?, error_message = ?, zoho_credit_note_id = ?, updated_at = NOW() WHERE id = ?`,
+                [status, message, String(noteId), r.id]
+            );
+        }
+    }
+
+    for (const { row, twins } of queue) {
+        const orderId = String(row.shopify_order_id).replace(/^#/, '');
+        const rows = [row, ...twins];
+        stats.checked++;
+        try {
+            const note = await zohoService.getCreditNote(row.zoho_credit_note_id);
+            if (!note) {
+                stats.noNote++;
+                stats.errors.push(`#${orderId}: note ${row.zoho_credit_note_id} not readable`);
+                continue;
+            }
+            const noteBalance = Math.round((parseFloat(note.balance_amount ?? note.balance) || 0) * 100) / 100;
+            if (String(note.status) === 'closed' || noteBalance <= 0.01) {
+                stats.alreadyClosed++;
+                await markRefund(rows, 'synced', null, note.creditnote_id);
+                continue;
+            }
+            // Partly spent credit is not a refund: only the remainder is owed,
+            // and paying the face value would over-refund the customer.
+            const alreadyRefunded = parseFloat(note.total_refunded_amount) || 0;
+            const inv = note.invoice_id ? await zohoService.getInvoice(note.invoice_id) : null;
+            const invBalance = inv ? Math.round((parseFloat(inv.balance) || 0) * 100) / 100 : NaN;
+            if (inv && invBalance > 0.01) {
+                // The invoice can take the credit after all — that is the
+                // sweeper's job and cheaper for everybody.
+                stats.invoiceStillDue++;
+                await markRefund(rows, 'credit_unapplied', `₹${noteBalance.toFixed(2)} now applicable to ${inv.invoice_number || note.invoice_id} (balance ₹${invBalance.toFixed(2)}) — handed to the sweep`, note.creditnote_id);
+                continue;
+            }
+
+            const amount = Math.min(noteBalance, Math.round(((parseFloat(note.total) || 0) - alreadyRefunded) * 100) / 100);
+            const entry = {
+                order_id: orderId, id: row.id, return_type: row.return_type,
+                note: note.creditnote_number || String(note.creditnote_id),
+                invoice: inv ? (inv.invoice_number || note.invoice_id) : null,
+                amount, cash_collected_on_invoice: inv ? Math.max(0, Math.round(((parseFloat(inv.amount ?? inv.total) || 0) - invBalance - (parseFloat(inv.credits_applied) || 0)) * 100) / 100) : null,
+                duplicate_rows: twins.length
+            };
+            if (dryRun) {
+                stats.wouldRefund.push(entry);
+                continue;
+            }
+
+            await zohoService.refundCreditNote(note.creditnote_id, {
+                amount,
+                from_account_id: fromAccountId,
+                refund_mode: refundMode,
+                reference_number: note.reference_number || `REF-${orderId}`,
+                description: `Return settlement for order #${orderId} — credit note could not be applied to a settled invoice`
+            });
+            stats.refunded++;
+            refundBudgetUsed++;
+            await markRefund(rows, 'refunded', `₹${amount.toFixed(2)} refunded from account ${fromAccountId}`, note.creditnote_id);
+            console.log(`✅ Zoho credit refund: ₹${amount.toFixed(2)} paid out on ${entry.note} for order #${orderId}`);
+        } catch (err) {
+            stats.failed++;
+            stats.errors.push(`#${orderId}: ${err.message}`);
+            if (isZohoRateLimit(err)) {
+                console.warn(`⏳ Zoho credit refunds: rate limited at order #${orderId} after ${stats.refunded} refund(s) — stopping for this run`);
+                stats.rateLimited = true;
+                break;
+            }
+        }
+    }
+
+    console.log(`💸 Zoho credit-note refunds${dryRun ? ' [DRY RUN]' : ''}: ${stats.checked} notes checked (${stats.twinRows} duplicate rows), ${stats.refunded} refunded, ` +
+        `${stats.alreadyClosed} already closed, ${stats.invoiceStillDue} handed back to the sweep, ${stats.noNote} unreadable, ${stats.failed} errors`);
+    if (dryRun && stats.wouldRefund.length) {
+        const total = stats.wouldRefund.reduce((s, w) => s + w.amount, 0);
+        console.log(`   would refund: ${stats.wouldRefund.slice(0, 20).map(w => `#${w.order_id} ${w.note} ₹${w.amount.toFixed(2)}`).join(', ')}` +
+            (stats.wouldRefund.length > 20 ? ` … (+${stats.wouldRefund.length - 20} more)` : '') + ` — total ₹${total.toFixed(2)}`);
+    }
+    return stats;
 }
 
 /**
@@ -2218,12 +2756,13 @@ async function retryReturn(returnId) {
 async function getReturnStats() {
     const today = new Date().toISOString().split('T')[0];
 
-    const [returnsToday, rtosToday, exchangesToday, creditNotesCreated, failedReturns] = await Promise.all([
+    const [returnsToday, rtosToday, exchangesToday, creditNotesCreated, failedReturns, unappliedCredits] = await Promise.all([
         dbAdapter.query(`SELECT COUNT(*) as count FROM zoho_returns WHERE return_type = ? AND created_at >= ?`, ['return', today]),
         dbAdapter.query(`SELECT COUNT(*) as count FROM zoho_returns WHERE return_type = ? AND created_at >= ?`, ['rto', today]),
         dbAdapter.query(`SELECT COUNT(*) as count FROM zoho_returns WHERE return_type = ? AND created_at >= ?`, ['exchange', today]),
         dbAdapter.query(`SELECT COUNT(*) as count FROM zoho_returns WHERE status = ? AND zoho_credit_note_id IS NOT NULL`, ['synced']),
-        dbAdapter.query(`SELECT COUNT(*) as count FROM zoho_returns WHERE status = ?`, ['failed'])
+        dbAdapter.query(`SELECT COUNT(*) as count FROM zoho_returns WHERE status = ?`, ['failed']),
+        dbAdapter.query(`SELECT COUNT(*) as count FROM zoho_returns WHERE status = ?`, ['credit_unapplied'])
     ]);
 
     return {
@@ -2233,7 +2772,11 @@ async function getReturnStats() {
             exchanges: exchangesToday[0]?.count || 0
         },
         creditNotesCreated: creditNotesCreated[0]?.count || 0,
-        failedReturns: failedReturns[0]?.count || 0
+        failedReturns: failedReturns[0]?.count || 0,
+        // Notes that exist but the invoice refused: the return IS booked, the
+        // customer has not been settled. What "the return never registered in
+        // Zoho" turns out to mean in almost every case.
+        unappliedCreditNotes: unappliedCredits[0]?.count || 0
     };
 }
 
@@ -2296,6 +2839,14 @@ module.exports = {
     // than the invoice date", and the rule is a boundary condition.
     creditNoteDateFor,
     retryReturn,
+    sweepUnappliedCreditNotes,
+    settleCreditNotesByRefund,
+    // exported for the settled-invoice test (tmp/test-credit-note-settlement.js):
+    // a paid invoice must not receive a doomed apply call, and must not be
+    // reported as synced either.
+    invoiceIsSettled,
+    creditNoteLedgerOutcome,
+    ensureCreditNoteApplied,
     getReturnStats,
     getReturnLog,
     // exported for the name-comparator test (tmp/test-tightname.js) — the fold

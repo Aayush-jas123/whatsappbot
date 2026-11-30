@@ -363,6 +363,8 @@ const zohoCancelSweepCron = require('./src/services/zohoCancelSweepCron');
 // not-yet-synced invoice left the order unpaid permanently. This sweep is the
 // backstop that actually drains that backlog.
 const zohoCodSweepCron = require('./src/services/zohoCodSweepCron');
+// Retries credit-note applications the invoice refused at creation time.
+const zohoCreditSweepCron = require('./src/services/zohoCreditSweepCron');
 
 // Periodic duplicate invoice sweeper — runs every 15 min to catch any
 // invoices created by the native Zoho ↔ Shopify integration
@@ -844,6 +846,7 @@ async function startServer() {
         // sweeper above has never fired in production.
         if (process.env.ZOHO_ORGANIZATION_ID) zohoCancelSweepCron.init();
         if (process.env.ZOHO_ORGANIZATION_ID) zohoCodSweepCron.init();
+        if (process.env.ZOHO_ORGANIZATION_ID) zohoCreditSweepCron.init();
 
         // Keep the Inventory Control Tower's snapshot cached so the hub view opens
         // instantly. A cold rebuild detoasts ~20MB of items_json and can take 5–16s
