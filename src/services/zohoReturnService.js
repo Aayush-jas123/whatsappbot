@@ -1972,6 +1972,117 @@ async function backfillExchangeInvoice(opts) {
     return applyExchangePlan(plan);
 }
 
+// The register stores each side of a swap as JSONB, but writers have passed
+// both an array and a stringified array, so readers must accept either.
+const asItemList = (items) => {
+    if (Array.isArray(items)) return items;
+    if (typeof items !== 'string') return [];
+    try { const parsed = JSON.parse(items); return Array.isArray(parsed) ? parsed : []; } catch (e) { return []; }
+};
+
+/**
+ * How much of one side of a swap the register actually identifies: items that
+ * name a product, and items that carry a size (in `variant` or baked into the
+ * title). Deliberately NOT price or sku — those drift between the two writers
+ * on every re-notification and must never be read as a correction.
+ */
+function identityOfSwapSide(items) {
+    const list = asItemList(items);
+    let named = 0;
+    let sized = 0;
+    for (const i of list) {
+        const title = String(i?.title || i?.name || '');
+        if (title.trim()) named++;
+        if (String(i?.variant || '').trim() || extractSizeFromTitle(title)) sized++;
+    }
+    return { count: list.length, named, sized };
+}
+
+/**
+ * True when a repeat notification says something the booked one does not: the
+ * same number of items, more of them identified. The case that motivated this
+ * is the size — an exchange resolved before the dashboard knew the replacement
+ * size books a line named after the product alone, which matches no catalog
+ * item, so the invoice shows no size and no stock ever moves (#64622: the 18
+ * Nov intake wrote "HENLEY - 001 ( ACID WASH )" with no item_id; the 28 Nov
+ * re-resolve carried "- XL" and was discarded as a duplicate).
+ */
+function knowsSwapBetter(storedItems, incomingItems) {
+    const was = identityOfSwapSide(storedItems);
+    const now = identityOfSwapSide(incomingItems);
+    if (!now.count || now.count !== was.count) return false;
+    return now.named > was.named || now.sized > was.sized;
+}
+
+/**
+ * Re-book only the replacement half of an already-logged exchange.
+ *
+ * A better-identified repeat notification changes WHICH catalog item the
+ * replacement line points at and how it prints — never the amount. The credit
+ * note is deduped by reference and the money is already on these documents, so
+ * the reversal and payment steps are skipped on purpose: re-running them would
+ * move a payment that is already where it belongs and add a second comment to
+ * both invoices. The existing log row is refreshed in place so the register
+ * still holds exactly one active exchange per order.
+ */
+async function rebookExchangeReplacement({ orderId, logId, stored, originalItems, exchangedItems }) {
+    console.log(`🔁 Zoho exchange: order #${orderId} re-notified with a better-identified replacement `
+        + `(${identityOfSwapSide(stored.corrected_items).sized} → ${identityOfSwapSide(exchangedItems).sized} sized of `
+        + `${identityOfSwapSide(exchangedItems).count}) — re-lining against log ${logId}`);
+
+    await dbAdapter.run(
+        `UPDATE zoho_returns SET original_items = ?, corrected_items = ?, status = 'pending', error_message = NULL, updated_at = NOW() WHERE id = ?`,
+        [JSON.stringify(originalItems), JSON.stringify(exchangedItems), logId]
+    );
+
+    const written = { success: false, rebooked: true, logId, replacementInvoiceId: null, error: null };
+    try {
+        const originalInvoice = await findInvoiceForOrder(orderId);
+        const fullInvoice = originalInvoice ? await fetchFullInvoice(originalInvoice) : null;
+        if (!fullInvoice?.line_items?.length) {
+            throw new Error(`original invoice for order #${orderId} not found — nothing to pair the replacement with`);
+        }
+        // The swap stays money-neutral: the replacement is capped at what the
+        // credit note released, exactly as the first booking capped it. The
+        // ceiling must be read, not assumed — buildReplacementInvoiceLines
+        // grosses the recorded price by the line's GST, so without a cap the
+        // re-lined document bills the tax on top and opens a due nobody owes
+        // (seen on #64622: a paid ₹1,299 became ₹1,363.95 overdue).
+        const reference = creditNoteReference(orderId, 'exchange');
+        let creditNoteTotal = 0;
+        try {
+            const existingNotes = await zohoService.searchCreditNotes({ reference_number: reference });
+            creditNoteTotal = parseFloat(existingNotes[0]?.total) || 0;
+        } catch (cnErr) {
+            console.warn(`⚠️ Zoho exchange: credit note ${reference} could not be read (${cnErr.message}) — re-lining without a ceiling`);
+        }
+        const replacementInvoice = await createExchangeReplacementInvoice({
+            orderId,
+            exchangedItems,
+            originalItems,
+            originalInvoice: fullInvoice,
+            invoiceLines: fullInvoice.line_items,
+            creditNoteTotal
+        });
+        if (!replacementInvoice?.invoice_id) throw new Error('replacement invoice was not written');
+        written.replacementInvoiceId = replacementInvoice.invoice_id;
+        written.success = true;
+        await dbAdapter.run(
+            `UPDATE zoho_returns SET status = 'synced', zoho_exchange_invoice_id = ?, error_message = NULL, updated_at = NOW() WHERE id = ?`,
+            [replacementInvoice.invoice_id, logId]
+        );
+        console.log(`✅ Zoho exchange: order #${orderId} replacement invoice ${replacementInvoice.invoice_id} re-lined with the size`);
+    } catch (err) {
+        written.error = err.message;
+        await dbAdapter.run(
+            `UPDATE zoho_returns SET status = 'failed', error_message = ?, updated_at = NOW() WHERE id = ?`,
+            [err.message, logId]
+        ).catch(() => {});
+        console.error(`❌ Zoho exchange: re-booking the replacement for order #${orderId} failed: ${err.message}`);
+    }
+    return written;
+}
+
 /**
  * Handle an exchange (customer returns product A, gets product B).
  *
@@ -1999,9 +2110,14 @@ async function handleExchange(shopifyOrder, originalItems, exchangedItems) {
     // this guard, gets `alreadyProcessed` from the Books-side dedupe, and lands
     // as `synced` — quietly erasing the honest flag the settlement fix writes.
     const dupEx = await dbAdapter.query(
-        `SELECT id FROM zoho_returns WHERE shopify_order_id = ? AND return_type = 'exchange' AND status IN ('pending', 'synced', 'credit_unapplied')`,
+        `SELECT id, original_items, corrected_items FROM zoho_returns WHERE shopify_order_id = ? AND return_type = 'exchange' AND status IN ('pending', 'synced', 'credit_unapplied')`,
         [orderId]
     );
+    if (dupEx.length > 0 && knowsSwapBetter(dupEx[0].corrected_items, exchangedItems)) {
+        return rebookExchangeReplacement({
+            orderId, logId: dupEx[0].id, stored: dupEx[0], originalItems, exchangedItems
+        });
+    }
     if (dupEx.length > 0) {
         console.log(`✅ Zoho exchange: order #${orderId} already processed, skipping duplicate`);
         return { success: true, alreadyProcessed: true, logId: dupEx[0].id };

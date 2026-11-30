@@ -317,6 +317,18 @@ async function getCreditNote(creditNoteId) {
 }
 
 /**
+ * Re-line an existing credit note. Only needed to repair a note that was
+ * booked without a size (so it links no catalog item and never restocks);
+ * Books refuses the call once a note is settled, so callers must treat a
+ * failure as "leave the document alone", not as a retryable error.
+ */
+async function updateCreditNote(creditNoteId, creditNotePayload) {
+    const url = `${BOOKS_BASE()}/creditnotes/${creditNoteId}`;
+    const result = await zohoRequest('put', url, creditNotePayload);
+    return result.creditnote;
+}
+
+/**
  * Apply a credit note to the invoice it reverses, so the invoice's balance
  * actually drops. A credit note created "against" an invoice is not always
  * applied by Books — it can stay as unused customer credit, leaving the
@@ -733,6 +745,7 @@ module.exports = {
     // Credit Notes
     createCreditNote,
     getCreditNote,
+    updateCreditNote,
     applyCreditNote,
     refundCreditNote,
     listCreditNoteRefunds,
