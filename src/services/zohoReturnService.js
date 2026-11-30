@@ -2014,6 +2014,10 @@ async function handleExchange(shopifyOrder, originalItems, exchangedItems) {
         //    for the replacement moves onto the replacement invoice.
         let paymentMove = null;
         let paymentSettle = null;
+        // Step 3a is the only chance an exchange note gets on a paid order, so
+        // step 5 has to know whether it landed. Without this the flag stays
+        // invisible to the ledger write below.
+        let noteReappliedAfterMove = false;
         if (replacementInvoice?.invoice_id && fullInvoice) {
             try {
                 paymentMove = await moveExchangePayments({
@@ -2044,6 +2048,7 @@ async function handleExchange(shopifyOrder, originalItems, exchangedItems) {
                     reference,
                     returnType: 'exchange'
                 });
+                noteReappliedAfterMove = applied;
                 console.log(`🔁 Zoho exchange: order #${orderId} — credit note ${reference} `
                     + (applied ? 'applied once the payment move opened the invoice'
                         : 'still unapplied after the payment move'));
@@ -2092,8 +2097,17 @@ async function handleExchange(shopifyOrder, originalItems, exchangedItems) {
         //    replacement invoice is only half booked — record it as a failure so
         //    retryReturn (or the bulk backfill) picks the order up again.
         const partialFailure = (exchangedItems || []).length > 0 && !replacementInvoiceId;
-        const savedStatus = partialFailure ? 'failed' : 'synced';
-        const savedError = partialFailure ? `replacement invoice not created for order #${orderId}` : null;
+        // The same lie the return paths used to tell lived here too: this wrote
+        // `synced` whenever a replacement invoice existed, whether or not the
+        // credit note ever reached the invoice. Exchanges are the single
+        // biggest population in the register for exactly that reason.
+        const outcome = noteReappliedAfterMove
+            ? { status: 'synced', message: null }
+            : creditNoteLedgerOutcome(result);
+        const savedStatus = partialFailure ? 'failed' : outcome.status;
+        const savedError = partialFailure
+            ? `replacement invoice not created for order #${orderId}`
+            : outcome.message;
         if (partialFailure) {
             console.error(`❌ Zoho exchange: order #${orderId} has no replacement invoice — flagged for retry`);
         }
@@ -2110,7 +2124,8 @@ async function handleExchange(shopifyOrder, originalItems, exchangedItems) {
             );
         }
 
-        console.log(`✅ Zoho exchange: order #${orderId} → credit note ${result.creditNoteId || 'created'} + replacement invoice ${replacementInvoiceId || 'not created'}`);
+        console.log(`✅ Zoho exchange: order #${orderId} → credit note ${result.creditNoteId || 'created'} + replacement invoice ${replacementInvoiceId || 'not created'}`
+            + (savedStatus === 'credit_unapplied' ? ` — ${savedError}` : ''));
         return {
             success: true,
             partialFailure,
@@ -2119,6 +2134,8 @@ async function handleExchange(shopifyOrder, originalItems, exchangedItems) {
             replacementInvoiceId,
             paymentMove,
             paymentSettle,
+            status: savedStatus,
+            statusDetail: savedError,
             originalItems,
             exchangedItems
         };

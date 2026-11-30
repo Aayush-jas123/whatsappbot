@@ -71,7 +71,7 @@ function makeInvoice({ settled = false, quantity = 1, rate = 1199, charge = 99 }
 function reset(options = {}) {
     invoice = makeInvoice(options);
     notes = [];
-    calls = { apply: [], update: [], refunds: [], writes: 0 };
+    calls = { apply: [], update: [], refunds: [], recorded: [], writes: 0 };
 
     zohoCodService.ensureInvoiceExists = async () => [{ ...invoice }];
     zohoService.getInvoice = async () => ({ ...invoice });
@@ -131,9 +131,9 @@ function reset(options = {}) {
         return { code: 0 };
     };
     dbAdapter.query = async (sql) => (/zoho_bundle_map/.test(sql) ? [] : []);
-    dbAdapter.run = async (sql) => {
+    dbAdapter.run = async (sql, params) => {
         calls.writes++;
-        if (/UPDATE zoho_returns/.test(sql)) calls.update.push(sql);
+        if (/UPDATE zoho_returns/.test(sql)) calls.update.push({ sql, params });
         return { lastInsertRowid: 1 };
     };
     // Books only lets a credit note be refunded against a real account, and a
@@ -592,6 +592,96 @@ async function check(name, fn) {
         const stats = await zohoReturnService.settleCreditNotesByRefund({ dryRun: false, orderIds: ['66628'] });
         assert.equal(calls.refunds[0].amount, 300, 'paying the face value would over-refund a partly used note');
         assert.equal(stats.refunded, 1);
+    });
+
+    console.log('\n6️⃣ handleExchange — the swap path told the same lie, on the biggest population');
+    const exOriginal = [{ title: 'HENLEY - 001 (GREY) - M', sku: 'HENLEY-001-GREY-M', quantity: 1, price: 1199 }];
+    const exReplacement = [{ title: 'HENLEY - 001 (GREY) - L', sku: 'HENLEY-001-GREY-L', quantity: 1, price: 1199 }];
+
+    // The exchange flow touches four documents the return flow never sees. Only
+    // the behaviour under test is simulated: totals are the stub's, not the
+    // tax-builder's, so no check below asserts on a rupee amount.
+    function stubExchangePlumbing({ payments = [] } = {}) {
+        const replacement = {
+            invoice_id: 'INV-EXCH-66628',
+            invoice_number: 'EXCH-INV-66628',
+            customer_id: 'CUST-1',
+            status: 'open',
+            total: 1199,
+            credits_applied: 0,
+            balance: 1199,
+            line_items: []
+        };
+        calls.recorded = [];
+        zohoService.searchInvoice = async () => [];
+        zohoService.createInvoice = async () => ({ ...replacement });
+        zohoService.updateInvoice = async () => ({ ...replacement });
+        zohoService.markInvoiceSent = async () => ({ status: 'sent' });
+        zohoService.addInvoiceComment = async () => ({ code: 0 });
+        zohoService.getPayments = async () => payments.map(p => ({ ...p }));
+        // Deleting the receipt is what opens a paid invoice — the only moment
+        // Books accepts the exchange credit note.
+        zohoService.deletePayment = async () => {
+            invoice.balance = round2(invoice.total);
+            invoice.status = 'overdue';
+            return { code: 0 };
+        };
+        zohoService.recordPayment = async (payload) => {
+            calls.recorded.push(payload);
+            const target = payload.invoices?.[0]?.invoice_id;
+            const doc = String(target) === String(replacement.invoice_id) ? replacement : invoice;
+            doc.balance = round2((parseFloat(doc.balance) || 0) - round2(payload.amount));
+            if (doc.balance <= 0.01) doc.status = 'paid';
+            return { code: 0 };
+        };
+        // getInvoice now has to answer per document: step 3a re-reads the
+        // ORIGINAL invoice, step 3b re-reads the replacement.
+        zohoService.getInvoice = async (id) => String(id) === String(replacement.invoice_id)
+            ? { ...replacement }
+            : { ...invoice };
+        return replacement;
+    }
+
+    await check('paid exchange whose note never lands reports credit_unapplied, not synced', async () => {
+        reset({ settled: true });
+        stubExchangePlumbing();
+        const res = await zohoReturnService.handleExchange(
+            { ...shopifyOrder, financial_status: 'paid' }, exOriginal, exReplacement);
+        assert.equal(res.success, true);
+        assert.equal(res.status, 'credit_unapplied', 'a note that settles nothing is not a finished sync');
+        assert.match(res.statusDetail, /invoice already settled/);
+        assert.equal(calls.apply.length, 0, 'nothing opened the invoice, so step 3a must not retry the doomed apply');
+        // The return value is only half the story — the ledger row is what the
+        // sweeper and the worklist read.
+        const lastWrite = calls.update[calls.update.length - 1];
+        assert.equal(lastWrite.params[0], 'credit_unapplied', 'the row has to carry the same verdict');
+        assert.match(String(lastWrite.params[3]), /invoice already settled/);
+    });
+    await check('the payment move that opens the invoice lands the note, and it is synced', async () => {
+        reset({ settled: true });
+        stubExchangePlumbing({
+            payments: [{
+                payment_id: 'PAY-9', amount: 1298, customer_id: 'CUST-1', payment_mode: 'cash',
+                invoices: [{ invoice_id: 'INV-66628', amount_applied: 1298 }]
+            }]
+        });
+        const res = await zohoReturnService.handleExchange(
+            { ...shopifyOrder, financial_status: 'paid' }, exOriginal, exReplacement);
+        assert.equal(calls.apply.length, 1, 'step 3a is the only chance an exchange note gets');
+        assert.equal(notes[0].status, 'closed', 'the credit has to sit on the invoice, not as customer credit');
+        assert.equal(res.status, 'synced');
+        assert.equal(res.replacementInvoiceId, 'INV-EXCH-66628');
+        assert.equal(calls.update[calls.update.length - 1].params[0], 'synced');
+    });
+    await check('a swap with no replacement invoice stays failed', async () => {
+        reset({ settled: false });
+        stubExchangePlumbing();
+        zohoService.createInvoice = async () => { throw new Error('HTTP 400: the line item could not be found'); };
+        const res = await zohoReturnService.handleExchange(
+            { ...shopifyOrder, financial_status: 'paid' }, exOriginal, exReplacement);
+        // Half-booked outranks the credit-note verdict: retryReturn must pick it up.
+        assert.equal(res.status, 'failed');
+        assert.match(res.statusDetail, /replacement invoice not created/);
     });
 
     delete process.env.ZOHO_CREDIT_REFUND_ENABLED;
