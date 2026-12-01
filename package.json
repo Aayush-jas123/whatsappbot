@@ -12,6 +12,8 @@
     "test:health": "node test/testHealth.js",
     "test:zohocancel": "node test/testZohoCancelInvoiceVoid.js",
     "test:support-privacy": "node --test test/testSupportThreadPrivacy.js",
+    "test:support-redirect": "node test/test_support_redirect.js",
+    "test:support-redirect-live": "node test/test_support_redirect_live.js",
     "test:portal-thread": "node --test test/testPortalTicketThread.js",
     "test:suggest-desk": "node --test test/testSuggestReplyDesk.js",
     "test:zohoitems": "node test/testZohoItemResolver.js",

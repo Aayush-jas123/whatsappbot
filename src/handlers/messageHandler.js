@@ -4,46 +4,44 @@ const LanguageService = require('../services/languageService');
 const Customer = require('../models/Customer');
 const { dbAdapter } = require('../database/db');
 const { sanitizeInput, normalizePhone, getPhoneVariations } = require('../utils/validators');
-const { getPortalIdForNewTicket } = require('../utils/portalAssignment');
 const { invalidateCache, invalidateCachePrefix } = require('../utils/cache');
-
-const autoSupportAgent = require('../services/ai/autoSupportAgent');
 
 // How long after an order is placed the Confirm/Cancel/Edit buttons stay usable.
 const CONFIRMATION_WINDOW_HOURS = 24;
+
+// ── WhatsApp is no longer a support channel ────────────────────────────────
+// Anything inbound that is not a reply on the order-confirmation template is
+// pointed at the customer's website account, where the ticket has to be raised
+// so it lands on a portal thread instead of the WhatsApp inbox.
+const SUPPORT_LOGIN_URL = 'https://offcomfrt.in/account/login';
+
+// First line of the redirect, and the marker the cooldown lookup matches on —
+// the send is logged as a plain 'outgoing' row whose content starts here.
+const SUPPORT_REDIRECT_SENTINEL = '🎧 *OFFCOMFRT — Support has moved*';
+
+// One redirect per number per window; anything later is logged only.
+const SUPPORT_REDIRECT_HOURS = 24;
+
+function supportRedirectMessage() {
+    return [
+        SUPPORT_REDIRECT_SENTINEL,
+        '',
+        '▫️ We no longer handle support requests on WhatsApp.',
+        '▫️ Please log in to your account on our website and raise a ticket there — that is where our team replies, within *24 hours*:',
+        SUPPORT_LOGIN_URL,
+        '',
+        '▫️ Ticket open already? Please reply on that thread instead of here.',
+        '▫️ Confirming, cancelling or editing an order? The buttons on your order message still work in this chat.'
+    ].join('\n');
+}
 
 // Wording used when a button click arrives after the window has closed.
 function confirmationWindowExpiredMsg(orderId) {
     return `⏳ *This Order Is Past Our ${CONFIRMATION_WINDOW_HOURS}-Hour Window*
 
 ▫️ ${orderId ? `*Order ID:* ${orderId}\n` : ''}▫️ Confirm, cancel and edit requests are only automated within *${CONFIRMATION_WINDOW_HOURS} hours* of placing an order.
-▫️ For any change now, please type *support* and our team will help you directly.`;
-}
-
-// Generate a candidate ticket number: TKT-YYMMDD-XXXX (9000 per day instead of per year)
-function generateTicketNumber() {
-    const now = new Date();
-    const yy = String(now.getFullYear()).slice(-2);
-    const mm = String(now.getMonth() + 1).padStart(2, '0');
-    const dd = String(now.getDate()).padStart(2, '0');
-    const random = Math.floor(Math.random() * 9000 + 1000); // 4-digit random number
-    return `TKT-${yy}${mm}${dd}-${random}`;
-}
-
-// Generate a ticket number guaranteed not to collide with existing ones (up to 5 retries)
-async function generateUniqueTicketNumber() {
-    for (let attempt = 0; attempt < 5; attempt++) {
-        const candidate = generateTicketNumber();
-        const existing = await dbAdapter.query(
-            'SELECT id FROM support_tickets WHERE ticket_number = ? LIMIT 1',
-            [candidate]
-        );
-        if (!existing || existing.length === 0) return candidate;
-        console.warn(`[TICKET] Collision on ${candidate}, retrying (${attempt + 1}/5)...`);
-    }
-    // Fallback: append epoch ms to guarantee uniqueness
-    const fallback = `TKT-${Date.now()}-${Math.floor(Math.random() * 900 + 100)}`;
-    return fallback;
+▫️ For any change now, please raise a ticket from your account:
+${SUPPORT_LOGIN_URL}`;
 }
 
 class MessageHandler {
@@ -88,24 +86,14 @@ class MessageHandler {
             };
             const buttonCommand = buttonCommandMap[cleanMessage.toLowerCase()] || null;
 
-            // Check if customer has an active conversation lock (48-hour quiet period)
-            // This prevents bot automation after order confirmation template is sent
-            // Use phone variations since store_shoppers may have different formats
+            // Phone variations because store_shoppers may hold a different format.
             const phoneVariations = getPhoneVariations(normalizedPhone);
-            const activeLock = await dbAdapter.query(
-                'SELECT id, order_id, conversation_lock_until FROM store_shoppers WHERE phone = ANY(?) AND conversation_lock_until > NOW() ORDER BY created_at DESC LIMIT 1',
-                [phoneVariations]
-            );
 
-            if (activeLock && activeLock.length > 0) {
-                if (!buttonCommand && !attachment) {
-                    console.log(`[QUIET PERIOD] Blocking automated response for ${normalizedPhone} (locked until ${activeLock[0].conversation_lock_until})`);
-                    return;
-                }
-                if (buttonCommand) {
-                    console.log(`[QUIET PERIOD] Allowing button click: ${cleanMessage} for ${normalizedPhone}`);
-                }
-            }
+            // The 48-hour conversation lock used to return here for any free-text
+            // message — which also swallowed the Edit-details follow-up below, since
+            // the lock is set when the confirmation goes out. It is retired: text
+            // that is not a button click now reaches the support redirect, which
+            // rate-limits itself instead of going silent.
 
             // Get conversation state — still needed so the edit-details capture
             // (set by the shop_edit case) can collect the customer's free-text edit.
@@ -115,8 +103,14 @@ class MessageHandler {
             );
             const convState = convRows?.[0]?.state || null;
 
+            // A caption-less photo sent as the edit request is still the customer's
+            // evidence, so it is captured as a link the team can open.
+            const editText = cleanMessage || (attachment
+                ? `[${attachment.fileType}]${attachment.fileUrl ? ' ' + attachment.fileUrl : ''}`
+                : '');
+
             // Capture edit-details follow-up text after the customer pressed Edit Details
-            if (convState === 'awaiting_edit_details' && !buttonCommand && cleanMessage) {
+            if (convState === 'awaiting_edit_details' && !buttonCommand && editText) {
                 const now = new Date().toISOString();
                 try {
                     const convContextRows = await dbAdapter.query(
@@ -138,8 +132,8 @@ class MessageHandler {
                     const existingMessage = shopperRows?.[0]?.customer_message || '';
                     const actualPhone = shopperRows?.[0]?.phone || normalizedPhone;
                     const updatedMessage = existingMessage
-                        ? `${existingMessage}\n---\n${cleanMessage}`
-                        : cleanMessage;
+                        ? `${existingMessage}\n---\n${editText}`
+                        : editText;
 
                     await dbAdapter.query(
                         `UPDATE store_shoppers 
@@ -149,7 +143,7 @@ class MessageHandler {
                          WHERE phone = ? AND order_id = ?`,
                         [updatedMessage, now, currentCount + 1, actualPhone, targetOrderId]
                     );
-                    console.log(`[EDIT] Captured edit request from ${normalizedPhone} for order ${targetOrderId}: ${cleanMessage.substring(0, 50)}...`);
+                    console.log(`[EDIT] Captured edit request from ${normalizedPhone} for order ${targetOrderId}: ${editText.substring(0, 50)}...`);
                 } catch (dbErr) {
                     console.error('[EDIT] Failed to save edit request:', dbErr.message);
                 }
@@ -161,65 +155,8 @@ class MessageHandler {
 
                 await whatsappService.sendMessage(
                     normalizedPhone,
-                    `📝 *Edit Request Received*\n\n▫️ *Thank you!*\n▫️ Your request has been saved:\n"${cleanMessage.substring(0, 100)}${cleanMessage.length > 100 ? '...' : ''}"\n\n▫️ Our team will review and update your order.`
+                    `📝 *Edit Request Received*\n\n▫️ *Thank you!*\n▫️ Your request has been saved:\n"${editText.substring(0, 100)}${editText.length > 100 ? '...' : ''}"\n\n▫️ Our team will review and update your order.`
                 );
-                return;
-            }
-
-            // Capture support ticket description after customer was asked to describe their issue
-            if (convState === 'awaiting_customer_question' && !buttonCommand) {
-                const name = customer.name || senderName || 'Customer';
-                const ticketNumber = await generateUniqueTicketNumber();
-                const portalId = await getPortalIdForNewTicket();
-                await dbAdapter.query(
-                    'INSERT INTO support_tickets (ticket_number, customer_phone, customer_name, message, portal_id, is_read) VALUES (?, ?, ?, ?, ?, false)',
-                    [ticketNumber, normalizedPhone, name, cleanMessage, portalId]
-                );
-                // Save attachment for this new ticket if present
-                if (attachment && attachment.fileUrl) {
-                    try {
-                        const newTicket = await dbAdapter.query(
-                            'SELECT id, ticket_number FROM support_tickets WHERE ticket_number = ? LIMIT 1',
-                            [ticketNumber]
-                        );
-                        const mediaService = require('../services/mediaService');
-                        await mediaService.saveAttachment({
-                            ticketId: newTicket?.[0]?.id || null,
-                            customerPhone: normalizedPhone,
-                            fileUrl: attachment.fileUrl,
-                            fileType: attachment.fileType,
-                            fileName: attachment.fileName,
-                            fileSize: attachment.fileSize,
-                            mimeType: attachment.mimeType,
-                            caption: attachment.caption || null,
-                            direction: 'incoming'
-                        });
-                        if (attachment.cloudinaryPublicId) {
-                            const supportMedia = require('../services/supportMediaService');
-                            await supportMedia.registerIncoming({
-                                channel: 'whatsapp',
-                                ticketRef: newTicket?.[0]?.ticket_number || ticketNumber,
-                                actor: normalizedPhone,
-                                publicId: attachment.cloudinaryPublicId,
-                                secureUrl: attachment.fileUrl,
-                                thumbnailUrl: attachment.thumbnailUrl || null,
-                                bytes: attachment.fileSize || null,
-                                mimeType: attachment.mimeType || null
-                            });
-                        }
-                    } catch (attErr) {
-                        console.error('[MEDIA] Failed to save attachment:', attErr.message);
-                    }
-                }
-                await dbAdapter.query(
-                    'UPDATE conversations SET state = NULL WHERE customer_phone = ?',
-                    [normalizedPhone]
-                );
-                await whatsappService.sendMessage(
-                    normalizedPhone,
-                    `⚫ *OFFCOMFRT — SUPPORT*\n\n▫️ *Thank you, ${name}.*\n▫️ Your query has been received.\n▫️ Ticket Number: *${ticketNumber}*\n\n▫️ Our team will respond within *24 hours*.`
-                );
-                console.log(`[TICKET] Created new ticket ${ticketNumber} for ${normalizedPhone}`);
                 return;
             }
 
@@ -230,141 +167,86 @@ class MessageHandler {
                 return;
             }
 
-            // Default path: Process AI decision engine to generate suggested reply for Admin Dashboard
-            const name = customer.name || senderName || 'Customer';
-
-            let aiSuggestion = null;
-            let scenarioTag = 'general';
-            let aiConfidence = null;
-            let aiSentiment = null;
-
-            // Skip AI for media-only messages (no text to analyze)
-            if (cleanMessage) {
-                // Fetch recent messages for multi-turn context
-                let recentMessages = [];
-                try {
-                    const recentRows = await dbAdapter.query(
-                        `SELECT message_content, message_type FROM messages
-                         WHERE customer_phone LIKE ? ORDER BY id DESC LIMIT 6`,
-                        [`%${normalizedPhone.slice(-10)}`]
-                    );
-                    recentMessages = (recentRows || []).reverse().map(r =>
-                        `${r.message_type === 'incoming' ? 'Customer' : 'Agent'}: ${String(r.message_content || '').substring(0, 150)}`
-                    );
-                } catch (e) { /* non-critical */ }
-
-                const autoResult = await autoSupportAgent.processCustomerMessage(normalizedPhone, cleanMessage, name, { recentMessages });
-
-                aiSuggestion = (autoResult && autoResult.reply) ? autoResult.reply : null;
-                scenarioTag = (autoResult && autoResult.scenario) ? autoResult.scenario : 'general';
-                aiConfidence = (autoResult && autoResult.confidence != null) ? autoResult.confidence : null;
-                aiSentiment = (autoResult && autoResult.sentiment) ? autoResult.sentiment : null;
-
-                if (aiSuggestion) {
-                    console.log(`💡 [AI DASHBOARD SUGGESTION] Generated for ${normalizedPhone} (Scenario: ${scenarioTag}, Confidence: ${aiConfidence}, Sentiment: ${aiSentiment}). Routing to Admin Dashboard.`);
-                }
-            }
-
-            // Create or update Support Ticket for Admin Dashboard (DO NOT send to customer directly)
-            // For media-only messages (empty cleanMessage), use a descriptive placeholder
-            const messageContent = cleanMessage || (attachment ? `[${attachment.fileType} attachment]` : '');
-            if (!messageContent && !attachment) return; // Nothing to ticket
-
-            const existingTicket = await dbAdapter.query(
-                'SELECT id, ticket_number FROM support_tickets WHERE customer_phone = ? AND status = ? ORDER BY created_at DESC LIMIT 1',
-                [normalizedPhone, 'open']
-            );
-
-            if (existingTicket && existingTicket.length > 0) {
-                const ticketId = existingTicket[0].id;
-                const existingNumber = existingTicket[0].ticket_number;
-
-                // Auto-append to existing open ticket with AI suggestion attached
-                const appendContent = aiSuggestion
-                    ? `${messageContent}\n\n💡 [AI SUGGESTED REPLY - SOP: ${scenarioTag} | Confidence: ${aiConfidence} | Sentiment: ${aiSentiment}]\n${aiSuggestion}`
-                    : messageContent;
-
-                await dbAdapter.query(
-                    `UPDATE support_tickets
-                     SET message = message || '\n\n---\n' || ?,
-                         is_read = false,
-                         updated_at = CURRENT_TIMESTAMP,
-                         sentiment = COALESCE(?, sentiment),
-                         ai_confidence = COALESCE(?, ai_confidence),
-                         ai_scenario = COALESCE(?, ai_scenario)
-                     WHERE id = ?`,
-                    [appendContent, aiSentiment, aiConfidence, scenarioTag, ticketId]
-                );
-                console.log(`[DASHBOARD TICKET] Appended message & AI suggestion to open ticket ${existingNumber} for ${normalizedPhone}`);
-            } else {
-                // Create brand new ticket for Admin Dashboard with customer message + AI suggested reply
-                const ticketNumber = await generateUniqueTicketNumber();
-                const portalId = await getPortalIdForNewTicket();
-                const ticketMessage = aiSuggestion
-                    ? `${messageContent}\n\n💡 [AI SUGGESTED REPLY - SOP: ${scenarioTag} | Confidence: ${aiConfidence} | Sentiment: ${aiSentiment}]\n${aiSuggestion}`
-                    : messageContent;
-
-                await dbAdapter.query(
-                    `INSERT INTO support_tickets (ticket_number, customer_phone, customer_name, message, portal_id, is_read, sentiment, ai_confidence, ai_scenario)
-                     VALUES (?, ?, ?, ?, ?, false, ?, ?, ?)`,
-                    [ticketNumber, normalizedPhone, name, ticketMessage, portalId, aiSentiment, aiConfidence, scenarioTag]
-                );
-                console.log(`[DASHBOARD TICKET] Created ticket ${ticketNumber} for ${normalizedPhone} with AI suggestion ready for Admin review.`);
-            }
-
-            // Save media attachment if present (linked to the latest open ticket)
-            if (attachment && attachment.fileUrl) {
-                try {
-                    const latestTicket = await dbAdapter.query(
-                        'SELECT id, ticket_number FROM support_tickets WHERE customer_phone = ? AND status = ? ORDER BY created_at DESC LIMIT 1',
-                        [normalizedPhone, 'open']
-                    );
-                    const mediaService = require('../services/mediaService');
-                    await mediaService.saveAttachment({
-                        ticketId: latestTicket?.[0]?.id || null,
-                        customerPhone: normalizedPhone,
-                        fileUrl: attachment.fileUrl,
-                        fileType: attachment.fileType,
-                        fileName: attachment.fileName,
-                        fileSize: attachment.fileSize,
-                        mimeType: attachment.mimeType,
-                        caption: attachment.caption || null,
-                        direction: 'incoming'
-                    });
-                    // Register the Cloudinary lifecycle row so the desk/portal
-                    // render this image inline with status + retention tracking.
-                    if (attachment.cloudinaryPublicId) {
-                        const supportMedia = require('../services/supportMediaService');
-                        await supportMedia.registerIncoming({
-                            channel: 'whatsapp',
-                            ticketRef: latestTicket?.[0]?.ticket_number || null,
-                            actor: normalizedPhone,
-                            publicId: attachment.cloudinaryPublicId,
-                            secureUrl: attachment.fileUrl,
-                            thumbnailUrl: attachment.thumbnailUrl || null,
-                            bytes: attachment.fileSize || null,
-                            mimeType: attachment.mimeType || null
-                        });
-                    }
-                    console.log(`[MEDIA] Saved attachment for ticket (phone: ${normalizedPhone}): ${attachment.fileType}`);
-                } catch (attErr) {
-                    console.error('[MEDIA] Failed to save attachment:', attErr.message);
-                }
-            }
+            // ── Everything else: WhatsApp is not a support channel ──────────
+            // The inbound text is already logged above, so the thread keeps its
+            // history. No ticket is created or appended to and no AI suggestion is
+            // generated: the request has to be raised from the customer's website
+            // account so it lands on a portal thread. Incoming media is left
+            // unstored too — the customer is asked to attach it to the ticket.
+            await this.redirectToWebsiteSupport(normalizedPhone, {
+                hadAttachment: !!(attachment && attachment.fileUrl)
+            });
 
         } catch (error) {
-            console.error(`❌ [${normalizedPhone}] Error processing message:`, error.message);
+            // `normalizedPhone` is scoped to the try block, so the handler used to
+            // throw a ReferenceError here instead of logging and falling back.
+            console.error(`❌ [${phone}] Error processing message:`, error.message);
             if (error.response?.data) console.error('Meta API Error Details:', JSON.stringify(error.response.data, null, 2));
 
             // Best-effort fallback notification
             try {
                 await whatsappService.sendMessage(
                     phone,
-                    '📱 *OffComfrt*\n\n▫️ We encountered an issue processing your request.\n▫️ Please try again or contact our support team.'
+                    '📱 *OffComfrt*\n\n▫️ We encountered an issue processing your request.\n▫️ Please try again, or raise it from your account: https://offcomfrt.in/account/login'
                 );
             } catch (sentErr) {
                 console.error(`❌ [${phone}] Even fallback message failed:`, sentErr.message);
             }
+        }
+    }
+
+    /**
+     * Tell a WhatsApp sender to raise the request from their website account
+     * instead of opening a support ticket here. Called for every inbound that is
+     * not an order-template reply; the message itself is logged by
+     * processMessage, so the thread still shows what was asked.
+     *
+     * Rate-limited to one redirect per SUPPORT_REDIRECT_HOURS per number. The
+     * lookup reads the messages table for our own outgoing redirect (sent via
+     * whatsappService, which logs it as message_type 'outgoing' starting with
+     * SUPPORT_REDIRECT_SENTINEL), so the window survives a process restart and
+     * needs no new column. Rendering-wise the row behaves like any other agent
+     * message in both the admin and portal chat views.
+     *
+     * @returns {Promise<boolean>} true when the redirect was actually sent
+     */
+    async redirectToWebsiteSupport(normalizedPhone, options = {}) {
+        // A number left in the retired in-WhatsApp ticket flow must not stay
+        // pinned to it, or a stale state would keep short-circuiting this path.
+        try {
+            await dbAdapter.query(
+                "UPDATE conversations SET state = NULL WHERE customer_phone = ? AND state IN ('awaiting_customer_question', 'awaiting_support_query')",
+                [normalizedPhone]
+            );
+        } catch (err) {
+            console.error('[SUPPORT REDIRECT] Failed to clear legacy conversation state:', err.message);
+        }
+
+        const since = new Date(Date.now() - SUPPORT_REDIRECT_HOURS * 60 * 60 * 1000).toISOString();
+        try {
+            const already = await dbAdapter.query(
+                `SELECT id FROM messages
+                 WHERE customer_phone = ANY(?) AND message_type = 'outgoing'
+                   AND message_content LIKE ? AND created_at >= ?
+                 LIMIT 1`,
+                [getPhoneVariations(normalizedPhone), `${SUPPORT_REDIRECT_SENTINEL}%`, since]
+            );
+            if (already && already.length > 0) {
+                console.log(`[SUPPORT REDIRECT] ${normalizedPhone} already redirected within ${SUPPORT_REDIRECT_HOURS}h — logged only${options.hadAttachment ? ' (media not stored)' : ''}`);
+                return false;
+            }
+        } catch (err) {
+            // Send anyway: repeating one redirect beats leaving them with nothing.
+            console.error('[SUPPORT REDIRECT] Cooldown check failed:', err.message);
+        }
+
+        try {
+            await whatsappService.sendMessage(normalizedPhone, supportRedirectMessage());
+            console.log(`[SUPPORT REDIRECT] ${normalizedPhone} pointed at ${SUPPORT_LOGIN_URL}`);
+            return true;
+        } catch (err) {
+            console.error(`[SUPPORT REDIRECT] Failed to send redirect to ${normalizedPhone}:`, err.message);
+            return false;
         }
     }
 
@@ -405,20 +287,10 @@ class MessageHandler {
             }
 
             case 'support': {
-                // Trigger support ticket flow
-                try {
-                    await dbAdapter.query(
-                        'INSERT INTO conversations (customer_phone, state, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP) ON CONFLICT(customer_phone) DO UPDATE SET state = EXCLUDED.state, updated_at = CURRENT_TIMESTAMP',
-                        [phone, 'awaiting_support_query']
-                    );
-                    console.log(`[SUPPORT] State set for ${phone}: awaiting_support_query`);
-                } catch (dbErr) {
-                    console.error('[SUPPORT] Failed to set conversation state:', dbErr.message);
-                }
-                const supportMsg = lang !== 'en'
-                    ? `📱 *OffComfrt*\n\n${LanguageService.translate('help', lang).split('\n')[0]}\n\n▫️ Please type your question below.\n▫️ Our team will respond within *24 hours*.`
-                    : `🎧 *Contact Support*\n\n▫️ Please type your question or concern below and send it.\n\n▫️ Our team will review and respond within *24 hours*.`;
-                await whatsappService.sendMessage(phone, supportMsg);
+                // Retired as a ticket entry point — WhatsApp no longer collects
+                // support queries. Kept so an old keyword or button pointing here
+                // still sends the customer to their account.
+                await whatsappService.sendMessage(phone, supportRedirectMessage());
                 break;
             }
 
@@ -456,19 +328,8 @@ class MessageHandler {
                 break;
 
             case 'menu_contact_support': {
-                try {
-                    await dbAdapter.query(
-                        'INSERT INTO conversations (customer_phone, state, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP) ON CONFLICT(customer_phone) DO UPDATE SET state = EXCLUDED.state, updated_at = CURRENT_TIMESTAMP',
-                        [phone, 'awaiting_support_query']
-                    );
-                    console.log(`[SUPPORT] State set for ${phone}: awaiting_support_query`);
-                } catch (dbErr) {
-                    console.error('[SUPPORT] Failed to set conversation state:', dbErr.message);
-                }
-                const supportMsg = lang !== 'en'
-                    ? `📱 *OffComfrt*\n\n${LanguageService.translate('help', lang).split('\n')[0]}\n\n▫️ Please type your question below.\n▫️ Our team will respond within *24 hours*.`
-                    : `🎧 *Contact Support*\n\n▫️ Please type your question or concern below and send it.\n\n▫️ Our team will review and respond within *24 hours*.`;
-                await whatsappService.sendMessage(phone, supportMsg);
+                // Same as 'support': the menu row now only points at the website.
+                await whatsappService.sendMessage(phone, supportRedirectMessage());
                 break;
             }
 
@@ -1115,7 +976,7 @@ class MessageHandler {
                     { id: 'menu_return',           title: l.ret,     description: '🔄 Initiate a return request' },
                     { id: 'menu_exchange',         title: l.exc,     description: '🔁 Swap to a different size' },
 
-                    { id: 'menu_contact_support',  title: l.support, description: '🎧 Reply within 24 hours' },
+                    { id: 'menu_contact_support',  title: l.support, description: '🎧 Raise it from your account' },
                     { id: 'menu_language',         title: l.language,description: '🌐 Change language preference' }
                 ]
             }],

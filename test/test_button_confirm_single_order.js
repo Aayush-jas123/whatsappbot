@@ -38,6 +38,11 @@ function resetState(withConfirmations) {
 }
 
 // ── Stub dbAdapter ─────────────────────────────────────────────────────────
+// resolveShopperForButtonClick looks shoppers up by phone VARIATIONS (an array,
+// since store_shoppers may hold any format), so the stub matches either an
+// array or a bare phone string.
+const phoneMatches = (stored, param) => (Array.isArray(param) ? param.includes(stored) : param === stored);
+
 const dbAdapter = {
     async query(sql, params = []) {
         if (sql.includes('LEFT JOIN shopper_confirmations')) {
@@ -45,7 +50,7 @@ const dbAdapter = {
             const phone = params[0];
             const status = params.length > 1 ? params[1] : null;
             let rows = shoppers
-                .filter(s => s.phone === phone && (!status || s.status === status))
+                .filter(s => phoneMatches(s.phone, phone) && (!status || s.status === status))
                 .map(s => {
                     const c = confirmations.find(x => x.phone === s.phone && x.order_id === s.order_id);
                     return { id: s.id, order_id: s.order_id, confirmation_sent_at: c ? c.sent_at : null };
@@ -79,7 +84,7 @@ const dbAdapter = {
             const phone = params[0];
             const status = params.length > 1 ? params[1] : null;
             const rows = shoppers
-                .filter(s => s.phone === phone && (!status || s.status === status))
+                .filter(s => phoneMatches(s.phone, phone) && (!status || s.status === status))
                 .sort((a, b) => (a.created_at < b.created_at ? 1 : -1));
             return rows.slice(0, 1);
         }
@@ -115,7 +120,13 @@ stub('src/services/followUpService.js', {});
 stub('src/services/languageService.js', { translate: (key) => key });
 stub('src/models/Customer.js', { getOrCreate: async () => ({ phone: PHONE, preferred_language: 'en' }) });
 stub('src/database/db.js', { dbAdapter });
-stub('src/utils/validators.js', { sanitizeInput: (s) => (s || '').trim() });
+// normalizePhone / getPhoneVariations are both used on the button path, so the
+// stub has to provide them — a missing one used to crash the whole run.
+stub('src/utils/validators.js', {
+    sanitizeInput: (s) => (s || '').trim(),
+    normalizePhone: (p) => (p ? `+${String(p).replace(/\D/g, '').replace(/^0+/, '')}` : null),
+    getPhoneVariations: (p) => [String(p).replace(/\D/g, ''), `+${String(p).replace(/\D/g, '')}`].filter((v, i, a) => a.indexOf(v) === i)
+});
 stub('src/utils/portalAssignment.js', { getPortalIdForNewTicket: async () => null });
 stub('src/services/ai/autoSupportAgent.js', { processCustomerMessage: async () => ({ reply: null }) });
 
