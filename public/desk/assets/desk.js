@@ -1713,25 +1713,39 @@
   function openSettings(tab) {
     S.modal = { tab: tab || 'sla' };
     var ov = document.createElement('div');
-    ov.className = 'desk-modal-overlay';
+    ov.className = 'desk-modal-overlay desk-overlay-dock';
     ov.id = 'DeskModal';
-    ov.innerHTML = '<div class="desk-modal"><div class="desk-modal-head"><h2>Desk settings</h2>'
+    ov.innerHTML = '<div class="desk-modal desk-modal-dock"><div class="desk-modal-head"><h2>Desk settings</h2>'
       + '<button class="desk-btn-plain" onclick="DESK.closeModal()">Close</button></div>'
-      + '<div class="desk-modal-body" id="DeskSetBody"></div></div>';
+      + '<div class="desk-set-layout">'
+      +   '<nav class="desk-set-nav" id="DeskSetNav"></nav>'
+      +   '<div class="desk-set-pane desk-modal-body" id="DeskSetBody"></div>'
+      + '</div></div>';
     document.body.appendChild(ov);
+    positionDock(ov);
+    ov._dockResize = function () { positionDock(ov); };
+    window.addEventListener('resize', ov._dockResize);
     function onEsc(e) { if (e.key === 'Escape') closeModal(); }
     ov._escHandler = onEsc;
     document.addEventListener('keydown', onEsc);
     renderSettingsTab();
+  }
+  // The panel docks under the topbar; the bar wraps at narrow widths, so the
+  // offset is measured rather than hard-coded into the stylesheet.
+  function positionDock(ov) {
+    var tb = document.querySelector('.desk-topbar');
+    var top = tb ? Math.round(tb.getBoundingClientRect().bottom + 10) : 108;
+    ov.style.setProperty('--desk-dock-top', top + 'px');
   }
   function setTab(tab) { S.modal.tab = tab; renderSettingsTab(); }
   function renderSettingsTab() {
     var el = $('DeskSetBody');
     if (!el) return;
     var tabs = [['sla', 'SLA'], ['teams', 'Teams'], ['canned', 'Saved replies'], ['templates', 'Resolutions'], ['cost', 'Cost & risk'], ['portals', 'Portals & Shifts'], ['distribute', 'Distribution'], ['panalytics', 'Analytics'], ['logins', 'Logins'], ['whitelist', 'Access']];
-    var html = '<div class="desk-set-nav">'
-      + tabs.map(function (x) { return '<button class="desk-mode' + (S.modal.tab === x[0] ? ' active' : '') + '" onclick="DESK.setTab(\'' + x[0] + '\')">' + x[1] + '</button>'; }).join('')
-      + '</div>';
+    // Tabs live in their own rail element so the pane can scroll under it.
+    var nav = $('DeskSetNav');
+    if (nav) nav.innerHTML = tabs.map(function (x) { return '<button class="desk-mode' + (S.modal.tab === x[0] ? ' active' : '') + '" onclick="DESK.setTab(\'' + x[0] + '\')">' + x[1] + '</button>'; }).join('');
+    var html = '';
     var st = S.settings;
     if (S.modal.tab === 'sla') {
       html += '<div class="desk-form-grid">'
@@ -2639,6 +2653,7 @@
     var m = $('DeskModal');
     if (m) {
       if (m._escHandler) document.removeEventListener('keydown', m._escHandler);
+      if (m._dockResize) window.removeEventListener('resize', m._dockResize);
       m.remove();
     }
     S.modal = null;
